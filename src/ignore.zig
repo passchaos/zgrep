@@ -1,6 +1,7 @@
 //! Scoped .gitignore/.ignore rules. Call `isIgnored` for each entry before
 //! descending into directories, and restore the checkpoint when leaving a
-//! directory. Matching does not inspect ancestors or read the filesystem.
+//! directory. Clone the current scope for independent directory tasks. Matching
+//! does not inspect ancestors or read the filesystem.
 const std = @import("std");
 const glob = @import("glob.zig");
 
@@ -51,9 +52,41 @@ pub const Ignore = struct {
     rules: std.ArrayList(Rule) = .empty,
 
     const File = struct {
-        contents: []u8,
-        base: []u8,
+        storage: *Storage,
         first_rule: usize,
+    };
+
+    /// Rules borrow immutable bytes; each instance owns one reference per file.
+    const Storage = struct {
+        allocator: std.mem.Allocator,
+        references: std.atomic.Value(usize) = .init(1),
+        contents: []const u8,
+        base: []const u8,
+
+        fn create(allocator: std.mem.Allocator, contents: []const u8, base: []const u8) !*Storage {
+            const owned_contents = try allocator.dupe(u8, contents);
+            errdefer allocator.free(owned_contents);
+            const owned_base = try allocator.dupe(u8, normalize(base));
+            errdefer allocator.free(owned_base);
+            const storage = try allocator.create(Storage);
+            storage.* = .{ .allocator = allocator, .contents = owned_contents, .base = owned_base };
+            return storage;
+        }
+
+        fn retain(self: *Storage) void {
+            const before = self.references.fetchAdd(1, .monotonic);
+            std.debug.assert(before != 0 and before != std.math.maxInt(usize));
+        }
+
+        fn release(self: *Storage) void {
+            const before = self.references.fetchSub(1, .acq_rel);
+            std.debug.assert(before != 0);
+            if (before != 1) return;
+            const allocator = self.allocator;
+            allocator.free(self.contents);
+            allocator.free(self.base);
+            allocator.destroy(self);
+        }
     };
 
     const Rule = struct {
@@ -68,6 +101,23 @@ pub const Ignore = struct {
 
     pub fn init(allocator: std.mem.Allocator) Ignore {
         return .{ .allocator = allocator };
+    }
+
+    /// Copy the scope stack and rules while sharing immutable file bytes. Each
+    /// instance may add, restore, clone or deinit independently, including on
+    /// different threads. Synchronize mutations of the same instance with any
+    /// other access. Each storage's original allocator must outlive its snapshots
+    /// and support its final free on the thread releasing the last reference.
+    pub fn clone(self: *const Ignore, allocator: std.mem.Allocator) !Ignore {
+        var snapshot = Ignore.init(allocator);
+        errdefer snapshot.files.deinit(allocator);
+        errdefer snapshot.rules.deinit(allocator);
+        try snapshot.files.appendSlice(allocator, self.files.items);
+        try snapshot.rules.appendSlice(allocator, self.rules.items);
+        // No references are acquired until all fallible work is complete.
+        for (snapshot.files.items) |file| file.storage.retain();
+        snapshot.ignore_file_case_insensitive = self.ignore_file_case_insensitive;
+        return snapshot;
     }
 
     pub fn deinit(self: *Ignore) void {
@@ -89,8 +139,7 @@ pub const Ignore = struct {
         while (self.files.items.len > position) {
             const file = self.files.pop().?;
             self.rules.shrinkRetainingCapacity(file.first_rule);
-            self.allocator.free(file.contents);
-            self.allocator.free(file.base);
+            file.storage.release();
         }
     }
 
@@ -119,14 +168,12 @@ pub const Ignore = struct {
     }
 
     fn addFileImpl(self: *Ignore, contents: []const u8, base: []const u8, source: Source, report: ?*AddReport) !void {
-        const owned_contents = try self.allocator.dupe(u8, contents);
-        errdefer self.allocator.free(owned_contents);
-        const owned_base = try self.allocator.dupe(u8, normalize(base));
-        errdefer self.allocator.free(owned_base);
+        const storage = try Storage.create(self.allocator, contents, base);
+        errdefer storage.release();
         const first_rule = self.rules.items.len;
         errdefer self.rules.shrinkRetainingCapacity(first_rule);
 
-        var lines = std.mem.splitScalar(u8, owned_contents, '\n');
+        var lines = std.mem.splitScalar(u8, storage.contents, '\n');
         var first_line = true;
         var line_number: usize = 0;
         while (lines.next()) |raw_line| {
@@ -176,17 +223,16 @@ pub const Ignore = struct {
             };
             try self.rules.append(self.allocator, .{
                 .pattern = line,
-                .base = owned_base,
+                .base = storage.base,
                 .source = source,
-                .scope_depth = scopeDepth(owned_base),
+                .scope_depth = scopeDepth(storage.base),
                 .negated = negated,
                 .directory_only = directory_only,
                 .basename_only = !anchored and std.mem.indexOfScalar(u8, line, '/') == null,
             });
         }
         try self.files.append(self.allocator, .{
-            .contents = owned_contents,
-            .base = owned_base,
+            .storage = storage,
             .first_rule = first_rule,
         });
     }
@@ -661,4 +707,207 @@ test "strict invalid UTF-8 additions roll back rules and source metadata" {
     try std.testing.expectError(error.InvalidUtf8, ignore.addFile("valid\n\xff\n", "/repo"));
     try std.testing.expectEqual(position, ignore.checkpoint());
     try std.testing.expectEqual(Decision.none, ignore.matched("/repo/valid", false));
+}
+
+test "empty snapshots need no allocation and empty-file snapshots retain storage" {
+    var parent = Ignore.init(std.testing.allocator);
+    defer parent.deinit();
+    var empty = try parent.clone(std.testing.failing_allocator);
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.checkpoint());
+    try parent.addFile("# no rules\n", "/repo");
+    var snapshot = try parent.clone(std.testing.allocator);
+    defer snapshot.deinit();
+    parent.restore(0);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.checkpoint());
+    try std.testing.expectEqual(@as(usize, 1), snapshot.files.items[0].storage.references.load(.monotonic));
+    try std.testing.expectEqual(Decision.none, snapshot.matched("/repo/a.tmp", false));
+    try snapshot.addFile("*.tmp\n", "/repo");
+    try std.testing.expectEqual(Decision.ignore, snapshot.matched("/repo/a.tmp", false));
+    snapshot.restore(1);
+    try std.testing.expectEqual(Decision.none, snapshot.matched("/repo/a.tmp", false));
+}
+
+test "snapshots preserve priority and case options with independent scope stacks" {
+    var parent = Ignore.init(std.testing.allocator);
+    var parent_live = true;
+    defer if (parent_live) parent.deinit();
+    parent.ignore_file_case_insensitive = true;
+    try parent.addFileWithSource("*.TMP\n!keep.tmp\n", "/repo", .ignore);
+    try parent.addFileWithSource("!force.tmp\n", "/repo/src/deep", .gitignore);
+    try parent.addFileWithSource("force.tmp\n", "/repo/src", .custom);
+    try parent.addFile("# no rules\n", "/repo/src/deep");
+    var left = try parent.clone(std.testing.allocator);
+    defer left.deinit();
+    var right = try parent.clone(std.testing.allocator);
+    defer right.deinit();
+    const position = left.checkpoint();
+    try std.testing.expectEqual(parent.checkpoint(), position);
+    try std.testing.expect(left.files.items.ptr != parent.files.items.ptr);
+    try std.testing.expect(left.rules.items.ptr != parent.rules.items.ptr);
+    try std.testing.expect(left.files.items.ptr != right.files.items.ptr);
+    try std.testing.expect(left.rules.items.ptr != right.rules.items.ptr);
+    for (parent.files.items, left.files.items) |original, copied| {
+        try std.testing.expect(original.storage == copied.storage);
+        try std.testing.expectEqual(@as(usize, 3), original.storage.references.load(.monotonic));
+    }
+    try std.testing.expect(parent.rules.items[0].pattern.ptr == left.rules.items[0].pattern.ptr);
+    try std.testing.expect(parent.rules.items[0].base.ptr == left.rules.items[0].base.ptr);
+    try std.testing.expectEqual(Decision.whitelist, left.matched("/repo/KEEP.TMP", false));
+    try std.testing.expectEqual(Decision.ignore, left.matched("/repo/src/deep/FORCE.TMP", false));
+    try left.addFileWithSource("!force.tmp\n", "/repo/src/deep", .custom);
+    try std.testing.expectEqual(Decision.whitelist, left.matched("/repo/src/deep/FORCE.TMP", false));
+    try std.testing.expectEqual(Decision.ignore, parent.matched("/repo/src/deep/FORCE.TMP", false));
+    try std.testing.expectEqual(Decision.ignore, right.matched("/repo/src/deep/FORCE.TMP", false));
+    left.restore(position);
+    try std.testing.expectEqual(Decision.ignore, left.matched("/repo/src/deep/FORCE.TMP", false));
+    parent.deinit();
+    parent_live = false;
+    right.restore(0);
+    try std.testing.expectEqual(Decision.none, right.matched("/repo/KEEP.TMP", false));
+    try std.testing.expectEqual(Decision.whitelist, left.matched("/repo/KEEP.TMP", false));
+    try std.testing.expectEqual(Decision.ignore, left.matched("/repo/src/deep/FORCE.TMP", false));
+    for (left.files.items) |file| try std.testing.expectEqual(@as(usize, 1), file.storage.references.load(.monotonic));
+}
+
+test "snapshot storage is finally freed by its original allocator after parent deinit" {
+    var original = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var copied = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var parent = Ignore.init(original.allocator());
+    var parent_live = true;
+    defer if (parent_live) parent.deinit();
+    try parent.addFile("*.tmp\n", "/repo");
+    try parent.addFile("# no rules\n", "/repo/src");
+    var retained_bytes: usize = 0;
+    for (parent.files.items) |file| {
+        retained_bytes += @sizeOf(Ignore.Storage) + file.storage.contents.len + file.storage.base.len;
+    }
+    var snapshot = try parent.clone(copied.allocator());
+    var snapshot_live = true;
+    defer if (snapshot_live) snapshot.deinit();
+    parent.deinit();
+    parent_live = false;
+    try std.testing.expectEqual(retained_bytes, original.allocated_bytes - original.freed_bytes);
+    try std.testing.expectEqual(Decision.ignore, snapshot.matched("/repo/a.tmp", false));
+    const position = snapshot.checkpoint();
+    try snapshot.addFile("!keep.tmp\n", "/repo/src");
+    try std.testing.expectEqual(Decision.whitelist, snapshot.matched("/repo/src/keep.tmp", false));
+    snapshot.restore(position);
+    try std.testing.expectEqual(Decision.ignore, snapshot.matched("/repo/src/keep.tmp", false));
+    snapshot.deinit();
+    snapshot_live = false;
+    try std.testing.expect(copied.allocated_bytes > 0);
+    try std.testing.expectEqual(original.allocated_bytes, original.freed_bytes);
+    try std.testing.expectEqual(copied.allocated_bytes, copied.freed_bytes);
+}
+
+fn snapshotAllocationScenario(allocator: std.mem.Allocator) !void {
+    var parent = Ignore.init(std.testing.allocator);
+    defer parent.deinit();
+    try parent.addFile("*.tmp\n", "/repo");
+    try parent.addFile("# no rules\n", "/repo/src");
+    var snapshot = parent.clone(allocator) catch |err| {
+        for (parent.files.items) |file| try std.testing.expectEqual(@as(usize, 1), file.storage.references.load(.monotonic));
+        try std.testing.expectEqual(Decision.ignore, parent.matched("/repo/src/a.tmp", false));
+        return err;
+    };
+    defer snapshot.deinit();
+    const position = snapshot.checkpoint();
+    snapshot.addFile("!keep.tmp\n", "/repo/src") catch |err| {
+        try std.testing.expectEqual(position, snapshot.checkpoint());
+        try std.testing.expectEqual(Decision.ignore, snapshot.matched("/repo/src/keep.tmp", false));
+        for (parent.files.items) |file| try std.testing.expectEqual(@as(usize, 2), file.storage.references.load(.monotonic));
+        return err;
+    };
+    try std.testing.expectEqual(Decision.whitelist, snapshot.matched("/repo/src/keep.tmp", false));
+    try std.testing.expectEqual(Decision.ignore, parent.matched("/repo/src/keep.tmp", false));
+    snapshot.restore(position);
+    snapshot.restore(0);
+    for (parent.files.items) |file| try std.testing.expectEqual(@as(usize, 1), file.storage.references.load(.monotonic));
+    try std.testing.expectEqual(Decision.ignore, parent.matched("/repo/src/keep.tmp", false));
+}
+
+test "snapshot allocations and later additions clean up every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, snapshotAllocationScenario, .{});
+    var parent = Ignore.init(std.testing.allocator);
+    defer parent.deinit();
+    try parent.addFile("*.tmp\n", "/repo");
+    for (0..2) |failure| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = failure });
+        try std.testing.expectError(error.OutOfMemory, parent.clone(failing.allocator()));
+        try std.testing.expectEqual(@as(usize, 1), parent.files.items[0].storage.references.load(.monotonic));
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqual(Decision.ignore, parent.matched("/repo/a.tmp", false));
+    }
+}
+
+const ConcurrentSnapshot = struct {
+    ignore: Ignore,
+    live: bool = true,
+    err: ?anyerror = null,
+    completed: usize = 0,
+
+    fn run(self: *ConcurrentSnapshot, start: *std.atomic.Value(bool)) void {
+        while (!start.load(.acquire)) std.Thread.yield() catch {};
+        defer {
+            self.ignore.deinit();
+            self.live = false;
+        }
+        self.exercise() catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn exercise(self: *ConcurrentSnapshot) !void {
+        for (0..64) |_| {
+            var child = try self.ignore.clone(std.testing.allocator);
+            defer child.deinit();
+            const position = child.checkpoint();
+            try child.addFile("!shared.tmp\n", "/repo/child");
+            try std.testing.expectEqual(Decision.whitelist, child.matched("/repo/child/shared.tmp", false));
+            try std.testing.expectEqual(Decision.ignore, self.ignore.matched("/repo/child/shared.tmp", false));
+            child.restore(position);
+            try std.testing.expectEqual(Decision.ignore, child.matched("/repo/child/shared.tmp", false));
+            self.completed += 1;
+        }
+    }
+};
+
+test "independent snapshots clone mutate and deinit concurrently" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var parent = Ignore.init(std.testing.allocator);
+    var parent_live = true;
+    defer if (parent_live) parent.deinit();
+    try parent.addFile("*.tmp\n", "/repo");
+    try parent.addFile("# no rules\n", "/repo/child");
+    var workers: [4]ConcurrentSnapshot = undefined;
+    var initialized: usize = 0;
+    defer for (workers[0..initialized]) |*worker| {
+        if (worker.live) worker.ignore.deinit();
+    };
+    for (&workers) |*worker| {
+        worker.* = .{ .ignore = try parent.clone(std.testing.allocator) };
+        initialized += 1;
+    }
+    var start: std.atomic.Value(bool) = .init(false);
+    var threads: [workers.len]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        start.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&workers) |*worker| {
+        threads[started] = try std.Thread.spawn(.{}, ConcurrentSnapshot.run, .{ worker, &start });
+        started += 1;
+    }
+    start.store(true, .release);
+    parent.deinit();
+    parent_live = false;
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    for (&workers) |*worker| {
+        if (worker.err) |err| return err;
+        try std.testing.expect(!worker.live);
+        try std.testing.expectEqual(@as(usize, 64), worker.completed);
+    }
 }

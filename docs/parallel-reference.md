@@ -16,8 +16,9 @@ The heuristic is `min(available_parallelism(), 12)`, falling back to one if the
 platform query fails. Affinity and the execution environment can affect the
 available parallelism.
 
-An active sort mode such as `--sort=path` forces one thread; one explicit file
-or stdin also forces one thread. `--sort=none` clears sorting and allows
+An active sort mode such as `--sort=path` forces one thread; a single explicit
+file or stdin alone also forces one thread. Mixed stdin/directory roots retain
+the requested parallel output/statistics behavior. `--sort=none` clears sorting and allows
 parallel execution. Environment parsing occurs before the forced-serial choice,
 so invalid `RIPGREP_THREADS` still errors with `-j0 --sort=path`, whereas a
 positive CLI count bypasses that environment lookup.

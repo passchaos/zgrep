@@ -289,7 +289,7 @@ pub const Options = struct {
                     const n = try number(try value(args, inline_value));
                     self.search.before_context = n;
                     self.search.after_context = n;
-                } else if (std.mem.eql(u8, name, "max-count")) self.search.max_count = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "max-depth")) self.walk.max_depth = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "color")) {
+                } else if (std.mem.eql(u8, name, "max-count")) self.search.max_count = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "max-depth") or std.mem.eql(u8, name, "maxdepth")) self.walk.max_depth = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "color")) {
                     if (!std.mem.eql(u8, try value(args, inline_value), "never")) return error.UnsupportedOption;
                 } else if (std.mem.eql(u8, name, "threads")) {
                     self.threads = try number(try value(args, inline_value));

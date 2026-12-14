@@ -6,6 +6,10 @@ const input = @import("../input.zig");
 const types = @import("types.zig");
 const Workspace = @import("workspace.zig").Workspace;
 const LockedAllocator = @import("parallel_allocator.zig").LockedAllocator;
+pub const RootOptions = @import("discovery.zig").Options;
+pub const RootReport = @import("discovery.zig").Report;
+pub const searchRoots = @import("discovery.zig").searchRoots;
+pub const rootWorkerCount = @import("discovery.zig").workerCount;
 
 pub const Options = struct {
     match: matcher_mod.Options = .{},
@@ -226,4 +230,5 @@ pub fn searchPaths(allocator: std.mem.Allocator, io: std.Io, patterns: []const [
 
 test {
     _ = @import("parallel_tests.zig");
+    _ = @import("discovery.zig");
 }

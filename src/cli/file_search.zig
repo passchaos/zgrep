@@ -17,6 +17,8 @@ pub const Config = struct {
     options: *const Options,
     input: zgrep.input.Options,
     filename: bool,
+    /// Implicit cwd searches print paths without the leading './'.
+    strip_cwd_prefix: bool = false,
 };
 
 pub const Result = struct {
@@ -41,7 +43,7 @@ pub fn run(resources: Resources, config: Config, path: []const u8, writer: *std.
     }
     const searcher = zgrep.Searcher.init(resources.allocator, search_options);
     const started = std.Io.Clock.awake.now(resources.io);
-    const display_path = if (std.mem.eql(u8, path, "-")) "<stdin>" else path;
+    const display_path = if (std.mem.eql(u8, path, "-")) "<stdin>" else if (config.strip_cwd_prefix and std.mem.startsWith(u8, path, "./")) path[2..] else path;
     var counting = zgrep.printer.Counting.init(writer);
     var printer = Printer{
         .writer = if (options.statistics) &counting.writer else writer,

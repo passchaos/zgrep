@@ -80,20 +80,21 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
     }
     if (options.mode != .files and options.patterns.items.len == 0 and options.pattern_files.items.len == 0) return error.MissingPattern;
     if (options.mode != .files and options.search.max_count == 0) return 1;
+    var implicit_cwd = false;
     if (options.paths.items.len == 0) {
-        const stdin_tty = try std.Io.File.stdin().isTty(init.io);
-        try options.paths.append(allocator, if (stdin_tty or options.mode == .files) "." else "-");
+        implicit_cwd = options.mode == .files or !(try isReadableStdin(init.io));
+        try options.paths.append(allocator, if (implicit_cwd) "." else "-");
     }
     var filename = options.filename orelse (options.paths.items.len > 1);
-    if (options.filename == null) {
-        for (options.paths.items) |path| {
-            if (std.mem.eql(u8, path, "-")) continue;
-            const stat = std.Io.Dir.cwd().statFile(init.io, path, .{}) catch continue;
-            if (stat.kind == .directory) filename = true;
+    var directory_root = false;
+    for (options.paths.items) |path| {
+        if (std.mem.eql(u8, path, "-")) continue;
+        const stat = std.Io.Dir.cwd().statFile(init.io, path, .{}) catch continue;
+        if (stat.kind == .directory) {
+            directory_root = true;
+            if (options.filename == null) filename = true;
         }
     }
-    var files = try zgrep.walk.collect(allocator, init.io, options.paths.items, options.walk);
-    defer files.deinit();
     var input_options = options.input;
     if (input_options.mmap == .auto) {
         var map_files = options.paths.items.len <= 10;
@@ -107,6 +108,22 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
         }
         input_options.mmap = if (map_files) .always else .never;
     }
+    if (options.threads == 0) {
+        if (init.environ_map.get("RIPGREP_THREADS")) |value| options.threads = std.fmt.parseInt(usize, value, 10) catch return error.InvalidThreadCount;
+    }
+    const requested = if (options.sort_path) 1 else options.threads;
+    const config = file_search.Config{ .options = &options, .input = input_options, .filename = filename, .strip_cwd_prefix = implicit_cwd };
+    if (directory_root) {
+        const result = try parallel.runRoots(init.gpa, init.io, config, options.paths.items, writer, requested);
+        defer if (result.footer_separator) |bytes| init.gpa.free(bytes);
+        if (result.output_failed) {
+            if (output.err) |cause| if (cause == error.BrokenPipe) return exitStatus(options.quiet, result.any_match, result.any_error);
+            return error.WriteFailed;
+        }
+        return finishOutput(init.io, &options, output, started, result.statistics, result.any_match, result.any_error, result.footer_separator);
+    }
+    var files = try zgrep.walk.collect(allocator, init.io, options.paths.items, options.walk);
+    defer files.deinit();
     var any_error = false;
     for (files.issues.items) |issue| {
         if (issue.fatal) any_error = true;
@@ -115,22 +132,18 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
         for (files.issues.items) |issue| try diagnosticLine(init.io, issue.path, issue.err, issue.line);
     }
     if (options.mode == .files) {
-        for (files.paths.items) |path| {
-            try writer.writeAll(path);
+        if (!options.quiet) for (files.paths.items) |path| {
+            const display_path = if (config.strip_cwd_prefix and std.mem.startsWith(u8, path, "./")) path[2..] else path;
+            try writer.writeAll(display_path);
             try writer.writeByte(if (options.null_filename) 0 else '\n');
-        }
+        };
         try writer.flush();
-        return if (any_error) 2 else if (files.paths.items.len == 0) 1 else 0;
+        return exitStatus(options.quiet, files.paths.items.len > 0, any_error);
     }
     var aggregate: zgrep.printer.Statistics = .{};
     var any_match = false;
     var footer_separator: ?[]const u8 = null;
     defer if (footer_separator) |bytes| init.gpa.free(bytes);
-    const config = file_search.Config{ .options = &options, .input = input_options, .filename = filename };
-    if (options.threads == 0) {
-        if (init.environ_map.get("RIPGREP_THREADS")) |value| options.threads = std.fmt.parseInt(usize, value, 10) catch return error.InvalidThreadCount;
-    }
-    const requested = if (options.sort_path) 1 else options.threads;
     if (zgrep.parallel.workerCount(files.paths.items, requested) > 1) {
         const result = try parallel.run(init.gpa, init.io, config, files.paths.items, writer, requested);
         aggregate = result.statistics;
@@ -173,6 +186,11 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
             }
         }
     }
+    return finishOutput(init.io, &options, output, started, aggregate, any_match, any_error, footer_separator);
+}
+
+fn finishOutput(io: std.Io, options: *const Options, output: *std.Io.File.Writer, started: std.Io.Timestamp, aggregate: zgrep.printer.Statistics, any_match: bool, any_error: bool, footer_separator: ?[]const u8) !u8 {
+    const writer = &output.interface;
     // Finish file output before statistics, whose errors the reference ignores.
     // This keeps a closed pipe during search distinct from a footer-only error.
     writer.flush() catch |err| {
@@ -180,12 +198,13 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
         return err;
     };
     const status = exitStatus(options.quiet, any_match, any_error);
+    if (options.mode == .files) return status;
     if (options.mode == .json) {
-        zgrep.printer.Json.writeSummary(writer, aggregate, file_search.elapsedNs(started, init.io)) catch {};
+        zgrep.printer.Json.writeSummary(writer, aggregate, file_search.elapsedNs(started, io)) catch {};
         writer.flush() catch {};
     } else if (options.statistics) {
         if (footer_separator) |separator| writer.writeAll(separator) catch {};
-        file_search.writeStatistics(writer, aggregate, file_search.elapsedNs(started, init.io)) catch {};
+        file_search.writeStatistics(writer, aggregate, file_search.elapsedNs(started, io)) catch {};
         writer.flush() catch {};
     }
     return status;
@@ -193,6 +212,62 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
 
 fn exitStatus(quiet: bool, matched: bool, failed: bool) u8 {
     return if (quiet and matched) 0 else if (failed) 2 else if (matched) 0 else 1;
+}
+
+fn isReadableStdin(io: std.Io) std.Io.Cancelable!bool {
+    const stdin = std.Io.File.stdin();
+    const tty = try stdin.isTty(io);
+    if (tty) return false;
+    const stat = stdin.stat(io) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
+        return false;
+    };
+    return readableStdinKind(tty, stat.kind);
+}
+
+fn readableStdinKind(tty: bool, kind: ?std.Io.File.Kind) bool {
+    if (tty) return false;
+    return switch (kind orelse return false) {
+        .file, .named_pipe, .unix_domain_socket => true,
+        else => false,
+    };
+}
+
+test "implicit stdin accepts streams and files while devices choose cwd" {
+    for (std.enums.values(std.Io.File.Kind)) |kind| {
+        const expected = kind == .file or kind == .named_pipe or kind == .unix_domain_socket;
+        try std.testing.expectEqual(expected, readableStdinKind(false, kind));
+        try std.testing.expect(!readableStdinKind(true, kind));
+    }
+    // Metadata failures use the same conservative cwd fallback as devices.
+    try std.testing.expect(!readableStdinKind(false, null));
+    try std.testing.expect(!readableStdinKind(true, null));
+}
+
+test "implicit stdin probes preserve cancellation and ignore metadata failures" {
+    const Probe = struct {
+        fn tty(_: ?*anyopaque, _: std.Io.File) std.Io.Cancelable!bool {
+            return false;
+        }
+        fn canceledTty(_: ?*anyopaque, _: std.Io.File) std.Io.Cancelable!bool {
+            return error.Canceled;
+        }
+        fn canceledStat(_: ?*anyopaque, _: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            return error.Canceled;
+        }
+        fn failedStat(_: ?*anyopaque, _: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+            return error.AccessDenied;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    vtable.fileIsTty = Probe.canceledTty;
+    try std.testing.expectError(error.Canceled, isReadableStdin(io));
+    vtable.fileIsTty = Probe.tty;
+    vtable.fileStat = Probe.canceledStat;
+    try std.testing.expectError(error.Canceled, isReadableStdin(io));
+    vtable.fileStat = Probe.failedStat;
+    try std.testing.expect(!(try isReadableStdin(io)));
 }
 
 test {

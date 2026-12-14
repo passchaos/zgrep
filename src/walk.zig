@@ -5,6 +5,8 @@ const model = @import("filter/walk_types.zig");
 pub const Options = model.Options;
 pub const Issue = model.Issue;
 pub const FileList = model.FileList;
+pub const Sink = model.Sink;
+pub const IssueSink = model.IssueSink;
 pub const collect = implementation.collect;
 const Decision = implementation.Decision;
 const overridePath = implementation.overridePath;
@@ -145,6 +147,25 @@ test "walker follows links, reports loops and broken links, and releases the anc
     // Explicit files bypass globs; directory contents still obey them.
     try std.testing.expectEqual(@as(usize, 1), explicit.paths.items.len);
     try std.testing.expectEqualStrings(explicit_file, explicit.paths.items[0]);
+}
+
+test "walker follows ordinary descendants of valid aliases while pruning link edges" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    try testFile(tmp.dir, "target/root.txt", "needle\n");
+    try testFile(tmp.dir, "target/nested/child.txt", "needle\n");
+    try tmp.dir.symLink(std.testing.io, "target/nested", "alias", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, "..", "target/nested/up", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, ".", "target/nested/self", .{ .is_directory = true });
+    var files = try collect(allocator, std.testing.io, &.{root}, .{ .follow = true });
+    defer files.deinit();
+    try std.testing.expectEqual(@as(usize, 5), files.paths.items.len);
+    try std.testing.expect(testHasPath(&files, root, "alias/up/nested/child.txt"));
+    for (files.issues.items) |issue| try std.testing.expectEqual(error.SymLinkLoop, issue.err);
 }
 
 test "walker requires Git for VCS rules and respects source priority across scopes" {

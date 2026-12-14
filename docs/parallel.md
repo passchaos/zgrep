@@ -31,7 +31,7 @@ for (report.results, 0..) |result, index| switch (result) {
 默认处理器使用普通搜索 API，binary quit 检测到的文件不计入 `any_match`。
 一个文件失败后继续处理其余文件；函数自身的初始化失败或外部 I/O 取消会返回错误。
 
-工作者资源预先初始化，实际搜索按原子下标领取任务。`Group.concurrent` 启动失败
+工作者资源预先初始化，`searchPaths` 的实际搜索按原子下标领取任务。`Group.concurrent` 启动失败
 时停止增加工作者，已启动的任务和调用线程继续完成未取消的路径。包含 `-` 的整批
 输入采用一个工作者，确保 stdin 被独占。路径与模式借用至函数返回。
 
@@ -62,7 +62,7 @@ for (report.results, 0..) |result, index| switch (result) {
 
 CLI 支持 `-j N` / `--threads N`、`--sort=path/none` 和 `RIPGREP_THREADS`。
 零线程表示自动选择；有效环境变量可提供自动模式的线程数，非法值会报错。
-路径排序和 stdin 使用串行管线。未排序的并行输出按文件完成顺序写出，文件内的
+路径排序和单独 stdin 使用串行管线。未排序的并行输出按文件完成顺序写出，文件内的
 记录和替换续行保持完整，不混入其他文件。
 
 每个 CLI 工作者最多缓存 256 KiB 输出内容。超过此值后取得 stdout 锁，写出已经
@@ -80,5 +80,39 @@ CLI 支持 `-j N` / `--threads N`、`--sort=path/none` 和 `RIPGREP_THREADS`。
 复用。单一字面量的行内计数只扫描当前行；无输出、无匹配限额的候选统计将出现次数
 和匹配行数合并为一次扫描。上下文、反选、二进制事件及回调仍使用相应事件路径。
 
-当前文件发现仍通过 `walk.collect` 完成。动态并行遍历、编译程序跨工作者共享和
-跨批次持久工作池仍属于后续工作，完整目标见 [路线图](roadmap.md)。
+## 动态目录发现
+
+`parallel.searchRoots` 接受文件或目录根，遍历期间就调用各工作者的搜索处理器。
+它复用相同的 `Worker` 和 `Processor`，动态编号表示发现顺序，不保存逐路径结果数组。
+返回 `RootReport` 的完成数、失败数、发现数、匹配状态和观察到的队列占用；该值无需
+`deinit`。已知路径且需要逐路径结果时继续使用 `searchPaths`。
+
+```zig
+const report = try zgrep.parallel.searchRoots(
+    allocator, io, &.{"needle"}, roots,
+    .{ .parallel = .{ .workers = 4 }, .queue_capacity = 64 },
+    null,
+);
+std.debug.assert(report.completed <= report.discovered);
+```
+
+`RootOptions.walk` 复用 `walk.Options` 的过滤语义。`issues` 是可选 `walk.IssueSink`，
+路径只在回调中有效；回调返回 false 请求全局停止，返回错误会在工作者 join 后传播。
+普通文件搜索错误和 fatal 遍历错误计入 `failed`，规则警告仅通过回调报告。
+处理器接收的动态文件路径也只在该次回调内有效，需要保留时由处理器自行复制。
+
+目录和文件任务共用 `std.Io.Queue`，默认最多 64 个待处理任务。满队列不阻塞生产者，
+由当前工作者立即处理任务；没有额外线程启动时采用即时深度遍历。目录任务持有独立的
+ignore 数组并共享不可变规则内容，保留 Git 边界和自己的祖先链。单个活跃目录的直属
+entry 元数据仍随目录宽度增长，祖先与作用域随深度增长；此接口避免保留完整树的路径
+和结果数组，不承诺任意目录形状下固定的总内存。
+
+单独 stdin 使用一个工作者。混合 stdin 与其他根时，stdin 处理器通过专用锁独占，
+目录和其他文件可并行搜索。CLI 按请求线程数决定输出及统计分隔符；`-j1` 动态遍历
+直接使用串行 printer，多个工作者使用文件块缓冲。隐式 cwd 的显示路径不带 `./`，
+显式 `.` 保留前缀；stdin 可读性按文件/管道/socket 判断。
+
+CLI 有目录根时采用逐文件发现管线；排序强制一个工作者并按目录分量访问，
+未排序允许并行发现与搜索。只有显式文件时保留既有管线。
+编译程序跨工作者共享、跨批次持久工作池、真实冷缓存与其他平台仍属于后续工作，
+完整目标见 [路线图](roadmap.md)。

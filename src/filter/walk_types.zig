@@ -1,5 +1,7 @@
 const std = @import("std");
 pub const Options = struct {
+    /// Sort each directory before descent. Parallel discovery uses false.
+    sort: bool = true,
     hidden: bool = false,
     no_ignore: bool = false,
     follow: bool = false,
@@ -20,10 +22,28 @@ pub const Options = struct {
 };
 
 pub const Issue = struct { path: []const u8, err: anyerror, line: ?usize = null, fatal: bool = true };
+pub const IssueSink = struct {
+    context: ?*anyopaque,
+    /// Borrowed path; false requests traversal cancellation.
+    emit: *const fn (?*anyopaque, Issue) anyerror!bool,
+};
+pub const Sink = struct {
+    context: ?*anyopaque,
+    /// Borrowed path, consumed before the callback returns.
+    file: *const fn (?*anyopaque, []const u8) anyerror!bool,
+    issue: *const fn (?*anyopaque, Issue) anyerror!bool,
+};
 pub const FileList = struct {
     allocator: std.mem.Allocator,
     paths: std.ArrayList([]const u8) = .empty,
     issues: std.ArrayList(Issue) = .empty,
+    sink: ?Sink = null,
+    cancellation: ?*const @import("../search/types.zig").CancellationToken = null,
+    stopped: bool = false,
+
+    pub fn shouldStop(self: *const FileList) bool {
+        return self.stopped or if (self.cancellation) |token| token.isCanceled() else false;
+    }
 
     pub fn deinit(self: *FileList) void {
         for (self.paths.items) |path| self.allocator.free(path);
@@ -33,6 +53,11 @@ pub const FileList = struct {
         self.* = undefined;
     }
     pub fn addPath(self: *FileList, path: []const u8) !void {
+        if (self.shouldStop()) return;
+        if (self.sink) |sink| {
+            if (!try sink.file(sink.context, path)) self.stopped = true;
+            return;
+        }
         const owned = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned);
         try self.paths.append(self.allocator, owned);
@@ -48,6 +73,12 @@ pub const FileList = struct {
     }
     fn appendIssue(self: *FileList, path: []const u8, err: anyerror, line: ?usize, fatal: bool) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.Canceled) return error.Canceled;
+        if (self.shouldStop()) return;
+        if (self.sink) |sink| {
+            if (!try sink.issue(sink.context, .{ .path = path, .err = err, .line = line, .fatal = fatal })) self.stopped = true;
+            return;
+        }
         const owned = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned);
         try self.issues.append(self.allocator, .{ .path = owned, .err = err, .line = line, .fatal = fatal });
