@@ -88,6 +88,7 @@ pub fn runWithWorkspace(allocator: std.mem.Allocator, options: types.Options, ma
                 state.stats.matched_lines += stats.matched_lines;
                 state.stats.match_groups += stats.match_groups;
                 state.stats.matches += stats.matches;
+                if (stats.match_groups > 0) state.last_match_end = state.offset + stats.bytes_searched;
                 state.offset += stats.bytes_searched;
                 state.stats.bytes_searched = state.offset;
                 const consumed: usize = @intCast(stats.bytes_searched);
@@ -127,7 +128,7 @@ pub fn runWithWorkspace(allocator: std.mem.Allocator, options: types.Options, ma
         }
     }
     if (!state.done and partial.items.len != 0) try state.push(matcher, partial.items, false);
-    return state.stats;
+    return state.finish();
 }
 
 const BatchSink = struct {

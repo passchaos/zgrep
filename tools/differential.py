@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,8 @@ class Case:
     input: bytes | None = None
     cwd: str = "."
     env: dict[str, str | None] | None = None
+    comparison: str = "bytes"
+    note: str | None = None
 
 
 # Encoding names and aliases are factual data from encoding_rs 0.8.44's
@@ -960,6 +963,201 @@ def encoding_cases(root: Path) -> list[Case]:
     return cases
 
 
+def output_cases(root: Path) -> list[Case]:
+    write(root, "output/captures.txt", "ab c\na b\na ab abc\nfoo-12 foo-34\nbar-7\nalpha alpha\nALPHA\n猫 café α 123\n\nEND\n".encode())
+    write(root, "output/plain.txt", b"alpha beta\nalpha alpha\nno\n\nlast alpha")
+    write(root, "output/other.txt", b"no\nalpha\n")
+    write(root, "output/empty.txt", b"")
+    write(root, "output/newline.txt", b"\n")
+    write(root, "output/unicode.txt", "猫 café α\n猫猫\n".encode())
+    write(root, "output/crlf.txt", b"alpha beta\r\nalpha alpha\r\nno\r\n")
+    write(root, "output/nul.dat", b"alpha beta\0alpha alpha\0no\0")
+    write(root, "output/multiline.txt", b"pre\nfoo\nbar\nmid\nfoo\nbar\nend\n")
+    write(root, "output/invalid.dat", b"\xffA\nalpha\x80x\n")
+    write(root, "output/binary.dat", b"alpha\0tail\nalpha\n")
+    write(root, "output/walk/binary.dat", b"alpha\0tail\nalpha\n")
+    write(root, "output/walk/plain.txt", b"alpha\n")
+    write(root, "output/late.dat", b"alpha\n" + b"x\n" * 40000 + b"non\0tail\nalpha\n")
+    write(root, "output/late-walk/a.dat", b"alpha\n" + b"x\n" * 40000 + b"non\0tail\n")
+    invalid_path = "output/path-\udcff.txt"
+    write(root, invalid_path, b"alpha alpha\n")
+    cases = []
+
+    def add(name: str, *args: str, mode: str = "bytes", input_data: bytes | None = None, note: str | None = None) -> None:
+        cases.append(Case(f"output-{name}", tuple(args), input=input_data, comparison=mode, note=note))
+
+    templates = ("<$0>", "$2:$1", "${1}a:$1a", "${missing}", "$99", "$", "$$", "$$$1", "$${1}",
+                 "${}", "${missing", r"\1", r"\n", r"\\", "X\nY", "", "猫$1é", "$1_$2", "${1}_$2", "$0$0")
+    replace_modes = (("line", ()), ("only", ("-o",)), ("prefix", ("-o", "-n", "-b", "--column")),
+                     ("inverted-context", ("-v", "-C", "1", "-n")))
+    for index, template in enumerate(templates):
+        for name, flags in replace_modes:
+            add(f"replace-{index:02d}-{name}", *flags, "-r", template, "(a)(b)?", "output/captures.txt")
+    for name, patterns, replacement in (
+        ("global-numeric", ("(a)(b)", "(c)"), "$0:$1:$2:$3"),
+        ("global-named", ("(?P<x>ab)", "(?P<y>c)"), "${x}/${y}/$0"),
+    ):
+        for mode, flags in (("line", ()), ("only", ("-o",)), ("prefix", ("-o", "-n", "-b", "--column")), ("count", ("-c",))):
+            add(f"replace-{name}-{mode}", *flags, "-r", replacement, "-e", patterns[0], "-e", patterns[1], "output/captures.txt")
+    for name, pattern, replacement in (
+        ("named", "(?P<word>foo)-(?P<num>[0-9]+)", "$num:${word}:$0"),
+        ("optional", "(?P<word>foo)?(?P<tail>bar)", "[${word}][${tail}][$9]"),
+        ("nested", "((foo)-([0-9]+))", "$3/$2/$1/$0"),
+        ("noncapturing", "(?:foo)(-[0-9]+)?", "$1:$2:$0"),
+        ("name-case", "(?P<Word>foo)", "$word:${Word}:${word}"),
+        ("rich-name-dot", "(?P<name.part>foo)", "${name.part}"),
+        ("rich-name-unicode", "(?P<名>猫)", "${名}"),
+        ("rich-name-brackets", "(?P<a[0]>foo)", "${a[0]}"),
+        ("empty-regex", "", "X"),
+        ("empty-capture", "(a*)", "[$0][$1]"),
+        ("empty-after-nonempty", "(alpha)|$", "[$0][$1]"),
+        ("numeric-overflow", "(alpha)", "$123456789012345678901234567890"),
+    ):
+        add(f"replace-{name}", "-r", replacement, pattern, "output/captures.txt")
+    add("replace-duplicate-name-error", "-r", "$x", "-e", "(?P<x>alpha)", "-e", "(?P<x>beta)", "output/plain.txt")
+    add("replace-fixed-global", "-F", "-r", "[$0][$1]", "-e", "alpha", "-e", "beta", "output/plain.txt")
+    add("replace-invalid-replacement-bytes", "-r", "\udcff", "alpha", "output/plain.txt")
+    for index, pattern in enumerate((r"(foo)\n(bar)", "(foo)\n(bar)")):
+        for replacement_index, replacement in enumerate(("$2\n$1", "LONG-$0-$1")):
+            for name, flags in (("line", ()), ("prefix", ("-o", "-n", "-b", "--column"))):
+                add(f"replace-multiline-{index}-{replacement_index}-{name}", "-U", *flags, "-r", replacement, pattern, "output/multiline.txt")
+    add("replace-crlf", "--crlf", "-o", "-n", "-b", "--column", "-r", "LONGER", "alpha", "output/crlf.txt")
+    add("replace-null-data", "--null-data", "-o", "-n", "-b", "--column", "-r", "LONGER", "alpha", "output/nul.dat")
+    add("replace-stdin", "-o", "-n", "-b", "--column", "-r", "$2$1", "(a)(b)?", "-", input_data=(root / "output/captures.txt").read_bytes())
+    add("replace-path-invalid", "-H", "-r", "X", "alpha", invalid_path)
+
+    # The JSON comparator validates every record, exact counters and the byte
+    # length of the actual begin/match/context serialization, not selected fields.
+    json_variants = [
+        ("basic", ()), ("stats", ("--stats",)), ("quiet", ("-q",)), ("quiet-stats", ("-q", "--stats")),
+        ("no-line-number", ("-N",)), ("number-before-no-number", ("-n", "-N")),
+        ("no-number-before-number", ("-N", "-n")), ("only", ("-o",)),
+        ("prefix", ("-o", "-n", "-b", "--column")), ("invert", ("-v",)),
+        ("after", ("-A", "1")), ("before", ("-B", "1")), ("context", ("-C", "2")),
+        ("invert-context", ("-v", "-C", "1")), ("max", ("-m", "1")),
+        ("max-context", ("-m", "1", "-A", "2")), ("replace", ("-r", "LONG")),
+        ("replace-empty", ("-r", "")), ("replace-newline", ("-r", "X\nY")),
+        ("replace-prefix", ("-r", "LONG", "-o", "-n", "-b", "--column")),
+        ("replace-invert-context", ("-r", "X", "-v", "-C", "1")),
+        ("force-filename", ("-H",)), ("suppress-filename", ("-I",)), ("null-filename", ("-0",)),
+    ]
+    for name, flags in json_variants:
+        add(f"json-{name}", "--json", *flags, "alpha", "output/plain.txt", mode="json")
+    for name, paths in (("multiple", ("output/plain.txt", "output/other.txt")),
+                        ("multiple-empty", ("output/plain.txt", "output/empty.txt")),
+                        ("explicit-order", ("output/other.txt", "output/plain.txt")),
+                        ("invalid-path", (invalid_path,)), ("path-mixed", (invalid_path, "output/plain.txt")),
+                        ("missing-path", ("output/missing.txt",)), ("match-and-error", ("output/plain.txt", "output/missing.txt"))):
+        add(f"json-{name}", "--json", "alpha", *paths, mode="json")
+    add("json-quiet-multiple", "--json", "-q", "alpha", "output/plain.txt", "output/other.txt", mode="json")
+    add("json-quiet-error", "--json", "-q", "alpha", "output/plain.txt", "output/missing.txt", mode="json")
+    add("regression-json-late-walk", "--json", "alpha", "output/late-walk", mode="json")
+    add("regression-json-late-walk-quiet", "--json", "-q", "alpha", "output/late-walk", mode="json")
+    add("json-invalid-regex", "--json", "[", "output/plain.txt", mode="json")
+    add("json-no-match", "--json", "absent", "output/plain.txt", mode="json")
+    add("json-empty-file", "--json", "", "output/empty.txt", mode="json")
+    add("json-empty-line", "--json", "", "output/newline.txt", mode="json")
+    add("json-empty-unicode", "--json", "", "output/unicode.txt", mode="json")
+    add("json-empty-replacement", "--json", "-r", "X", "", "output/unicode.txt", mode="json")
+    add("json-crlf", "--json", "--crlf", "alpha", "output/crlf.txt", mode="json")
+    add("json-null-data", "--json", "--null-data", "-C", "1", "alpha", "output/nul.dat", mode="json")
+    add("json-unicode", "--json", "猫|café", "output/unicode.txt", mode="json")
+    add("json-unicode-replacement", "--json", "-r", "$1$0", "(猫)", "output/unicode.txt", mode="json")
+    add("json-invalid-lines", "--json", "-a", "A|alpha", "output/invalid.dat", mode="json")
+    add("json-invalid-replacement", "--json", "-r", "\udcff", "alpha", "output/plain.txt", mode="json")
+    note = "Retained gate for invalid-byte matching with Unicode disabled; no expected-field reduction."
+    add("json-no-unicode-invalid-dot", "--json", "-a", "--no-unicode", ".", "output/invalid.dat", mode="json", note=note)
+    add("json-no-unicode-invalid-capture", "--json", "-a", "--no-unicode", "-r", "$1", r"(\xFF)", "output/invalid.dat", mode="json", note=note)
+    add("json-local-no-unicode-invalid-dot", "--json", "-a", r"(?-u:.)", "output/invalid.dat", mode="json", note=note)
+    add("json-local-no-unicode-invalid-capture", "--json", "-a", "-r", "$1", r"(?-u:(\xFF))", "output/invalid.dat", mode="json", note=note)
+    for name, pattern, replacement in (("numeric", "(a)(b)?", "$2$1"),
+                                       ("named", "(?P<word>foo)-(?P<num>[0-9]+)", "$num/${word}"),
+                                       ("optional", "(?P<word>foo)?(?P<tail>bar)", "[${word}][${tail}]")):
+        add(f"json-captures-{name}", "--json", "-r", replacement, pattern, "output/captures.txt", mode="json")
+    add("json-global-captures", "--json", "-r", "$1:$2:$3", "-e", "(a)(b)", "-e", "(c)", "output/captures.txt", mode="json")
+    add("json-stdin", "--json", "alpha", "-", mode="json", input_data=(root / "output/plain.txt").read_bytes())
+    add("json-stdin-no-number", "--json", "-N", "-H", "alpha", "-", mode="json", input_data=(root / "output/plain.txt").read_bytes())
+    for name, flags, pattern in (("spanning", (), r"(foo)\n(bar)"),
+                                 ("only", ("-o",), r"(foo)\n(bar)"),
+                                 ("replace", ("-r", "$2\n$1"), r"(foo)\n(bar)"),
+                                 ("dotall", ("--multiline-dotall",), "foo.*bar"),
+                                 ("invert", ("-v",), r"foo\nbar"),
+                                 ("context", ("-C", "1"), r"foo\nbar"),
+                                 ("empty", (), "")):
+        add(f"json-multiline-{name}", "--json", "-U", *flags, pattern, "output/multiline.txt", mode="json")
+    for name, flags, path in (("explicit-default", (), "output/binary.dat"),
+                              ("explicit-convert", ("--binary", "--no-mmap"), "output/binary.dat"),
+                              ("raw", ("-a",), "output/binary.dat"),
+                              ("walk-quit", (), "output/walk"),
+                              ("walk-convert", ("--binary",), "output/walk"),
+                              ("late-reader", ("--no-mmap",), "output/late.dat"),
+                              ("late-map", ("--mmap",), "output/late.dat")):
+        add(f"json-binary-{name}", "--json", *flags, "alpha", path, mode="json")
+    for name, flags, path in (("utf8-bom", (), "encoding/bom/utf8-single.dat"),
+                              ("utf16-bom", (), "encoding/bom/utf16le-single.dat"),
+                              ("named-windows", ("-E", "windows-1252"), "encoding/windows-1252/known.dat")):
+        add(f"json-encoding-{name}", "--json", *flags, "alpha", path, mode="json")
+    for flag in ("-c", "-l", "--files-without-match", "--count-matches"):
+        add(f"json-mode-before-{flag.lstrip('-')}", flag, "--json", "alpha", "output/plain.txt", mode="adaptive")
+        add(f"json-mode-after-{flag.lstrip('-')}", "--json", flag, "alpha", "output/plain.txt", mode="adaptive")
+    add("json-mode-count-stats", "--json", "-c", "--stats", "alpha", "output/plain.txt", mode="adaptive")
+    add("json-mode-files", "--json", "--files", "output/walk", mode="adaptive")
+
+    for name, flags, pattern, path in (
+        ("basic", (), "alpha", "output/plain.txt"), ("quiet", ("-q",), "alpha", "output/plain.txt"),
+        ("count", ("-c",), "alpha", "output/plain.txt"), ("occurrences", ("--count-matches",), "alpha", "output/plain.txt"),
+        ("only", ("-o",), "alpha", "output/plain.txt"), ("replace", ("-r", "LONG"), "alpha", "output/plain.txt"),
+        ("replace-only", ("-r", "LONG", "-o"), "alpha", "output/plain.txt"),
+        ("invert", ("-v",), "alpha", "output/plain.txt"), ("context", ("-C", "1", "-n"), "alpha", "output/plain.txt"),
+        ("no-match", (), "absent", "output/plain.txt"), ("empty-file", (), "", "output/empty.txt"),
+        ("empty-pattern", (), "", "output/unicode.txt"), ("max", ("-m", "1"), "alpha", "output/plain.txt"),
+        ("crlf", ("--crlf",), "alpha", "output/crlf.txt"), ("null", ("--null-data",), "alpha", "output/nul.dat"),
+        ("binary", ("--binary",), "alpha", "output/binary.dat"),
+        ("encoding", ("-E", "windows-1252"), "alpha", "encoding/windows-1252/known.dat"),
+        ("multiline", ("-U",), r"foo\nbar", "output/multiline.txt"),
+    ):
+        add(f"stats-{name}", "--stats", *flags, pattern, path, mode="stats")
+    add("stats-multiple", "--stats", "alpha", "output/plain.txt", "output/other.txt", mode="stats")
+    add("stats-missing-path", "--stats", "alpha", "output/missing.txt", mode="adaptive")
+    add("stats-match-and-error", "--stats", "alpha", "output/plain.txt", "output/missing.txt", mode="stats")
+    add("stats-list-disabled", "--stats", "-l", "alpha", "output/plain.txt", mode="adaptive")
+
+    # Additional regressions from the first actual output gate. Preserve all
+    # preceding cases; these pin ordinary versus true-multiline strategies.
+    write(root, "output/adjacent-spanning.txt", b"a\nb\na\nb\n")
+    write(root, "output/after-match.txt", b"alpha\nalpha alpha\nno\n")
+    write(root, "output/dollar-terminated.txt", b"a\nlonger\n")
+    write(root, "output/dollar-unterminated.txt", b"a\nlonger")
+    for name, flags in (("full", ("-n", "-b", "--column")), ("only", ("-o", "-n", "-b", "--column"))):
+        add(f"regression-lf-replacement-{name}", *flags, "-r", "X\nY", "alpha", "output/plain.txt")
+    for pattern_name, pattern in (("literal", "alpha"), ("star", "a*"), ("empty", "")):
+        for replacement_name, replacement in (("single", "X"), ("lf", "X\nY")):
+            for mode_name, flags in (("full", ("-n", "-b", "--column")), ("only", ("-o", "-n", "-b", "--column"))):
+                add(f"regression-u-ordinary-{pattern_name}-{replacement_name}-{mode_name}", "-U", *flags,
+                    "-r", replacement, pattern, "output/plain.txt")
+    for replacement_name, replacement in (("single", "X"), ("lf", "X\nY")):
+        for mode_name, flags in (("full", ("-n", "-b", "--column")), ("only", ("-o", "-n", "-b", "--column"))):
+            add(f"regression-u-dollar-group-{replacement_name}-{mode_name}", "-U", *flags, "-r", replacement,
+                "$", "output/dollar-terminated.txt")
+    add("regression-u-only-empty-replacement", "-U", "-o", "-r", "", r"foo\nbar", "output/multiline.txt")
+    add("regression-u-only-empty-replacement-prefix", "-U", "-o", "-n", "-b", "--column", "-r", "", r"foo\nbar", "output/multiline.txt")
+    add("regression-json-adjacent-spanning", "--json", "-U", r"a\nb", "output/adjacent-spanning.txt", mode="json")
+    add("regression-json-adjacent-spanning-max", "--json", "-U", "-m", "1", r"a\nb", "output/adjacent-spanning.txt", mode="json")
+    add("regression-replace-adjacent-spanning", "-U", "-n", "-b", "--column", "-r", "[$0]", r"a\nb", "output/adjacent-spanning.txt")
+    add("regression-replace-adjacent-spanning-max", "-U", "-m", "1", "-n", "-b", "--column", "-r", "[$0]", r"a\nb", "output/adjacent-spanning.txt")
+    add("regression-json-after-match-count", "--json", "-m", "1", "-A", "2", "alpha", "output/after-match.txt", mode="json")
+    add("regression-stats-after-match-count", "--stats", "-m", "1", "-A", "2", "alpha", "output/after-match.txt", mode="stats")
+    for name, flags in (("json", ("--json",)), ("json-quiet", ("--json", "-q")),
+                        ("json-stats", ("--json", "--stats")), ("stats", ("--stats",))):
+        add(f"regression-max-zero-{name}", *flags, "-m", "0", "alpha", "output/plain.txt", mode="adaptive")
+    for ending in ("terminated", "unterminated"):
+        for scope, flags in (("line", ()), ("u", ("-U",))):
+            for mode_name, output_flags in (("full", ("-n", "-b", "--column")), ("only", ("-o", "-n", "-b", "--column"))):
+                add(f"regression-dollar-eof-{ending}-{scope}-{mode_name}", *flags, *output_flags, "-r", "X",
+                    "$", f"output/dollar-{ending}.txt")
+    return cases
+
+
 def randomized_cases(root: Path, seed: int, count: int) -> list[Case]:
     rng = random.Random(seed)
     words = ["alpha", "ALPHA", "Alpha", "beta", "needle", "NEEDLE", "omega",
@@ -1047,8 +1245,167 @@ def describe_result(result: dict, include_bytes: bool = False) -> dict:
     return described
 
 
+STAT_COUNTERS = ("searches", "searches_with_match", "bytes_searched", "bytes_printed", "matched_lines", "matches")
+HUMAN_STATS = re.compile(
+    rb"\n([0-9]+) matches\n([0-9]+) matched lines\n([0-9]+) files contained matches\n"
+    rb"([0-9]+) files searched\n([0-9]+) bytes printed\n([0-9]+) bytes searched\n"
+    rb"([0-9]+(?:\.[0-9]+)?) seconds spent searching\n([0-9]+(?:\.[0-9]+)?) seconds total\n\Z")
+
+
+def json_comparison(data: bytes, returncode: int | None) -> dict:
+    """Validate complete JSONL and its byte counters before removing durations."""
+    issues, records, checks = [], [], []
+    active_path = None
+    active_printed = total_printed = summaries = 0
+
+    def integer(value: object) -> bool:
+        return type(value) is int and value >= 0
+
+    def byte_object(value: object, field: str) -> bytes:
+        if not isinstance(value, dict) or len(value) != 1 or not ("text" in value or "bytes" in value):
+            raise ValueError(f"{field} must contain exactly one text or bytes field")
+        if "text" in value:
+            if not isinstance(value["text"], str):
+                raise ValueError(f"{field}.text must be a string")
+            return value["text"].encode("utf-8", errors="strict")
+        if not isinstance(value["bytes"], str):
+            raise ValueError(f"{field}.bytes must be base64 text")
+        decoded = base64.b64decode(value["bytes"], validate=True)
+        if base64.b64encode(decoded).decode("ascii") != value["bytes"]:
+            raise ValueError(f"{field}.bytes is not canonical base64")
+        return decoded
+
+    def duration(value: object, field: str) -> None:
+        if not isinstance(value, dict) or set(value) != {"secs", "nanos", "human"}:
+            raise ValueError(f"{field} must contain secs/nanos/human")
+        if not integer(value["secs"]) or not integer(value["nanos"]) or value["nanos"] >= 1_000_000_000 or not isinstance(value["human"], str):
+            raise ValueError(f"{field} has invalid duration types or ranges")
+
+    def stats(value: object) -> None:
+        if not isinstance(value, dict) or set(value) != {"elapsed", *STAT_COUNTERS}:
+            raise ValueError("stats must contain every reference counter and elapsed")
+        for key in STAT_COUNTERS:
+            if not integer(value[key]):
+                raise ValueError(f"stats.{key} must be a nonnegative integer")
+        duration(value["elapsed"], "stats.elapsed")
+
+    def object_pairs(pairs: list[tuple[str, object]]) -> dict:
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"non-JSON numeric constant: {value}")
+
+    for index, raw in enumerate(data.splitlines(keepends=True)):
+        try:
+            record = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=object_pairs, parse_constant=reject_constant)
+            if not isinstance(record, dict) or set(record) != {"type", "data"} or not isinstance(record["data"], dict):
+                raise ValueError("record must contain type and object data")
+            kind, body = record["type"], record["data"]
+            if kind not in ("begin", "match", "context", "end", "summary"):
+                raise ValueError(f"unknown JSON record type: {kind}")
+            if kind == "summary":
+                if set(body) != {"elapsed_total", "stats"} or active_path is not None:
+                    raise ValueError("summary shape or unclosed subject")
+                duration(body["elapsed_total"], "data.elapsed_total")
+                stats(body["stats"])
+                summaries += 1
+                checks.append({"record": index, "type": kind, "actual_serialized_bytes": total_printed,
+                               "reported_bytes_printed": body["stats"]["bytes_printed"]})
+            else:
+                byte_object(body.get("path"), "path")
+                if kind == "begin":
+                    if set(body) != {"path"} or active_path is not None or summaries:
+                        raise ValueError("begin shape or subject/summary ordering")
+                    active_path, active_printed = body["path"], len(raw)
+                    total_printed += len(raw)
+                elif kind in ("match", "context"):
+                    if set(body) != {"path", "lines", "line_number", "absolute_offset", "submatches"} or body["path"] != active_path:
+                        raise ValueError("match/context shape or subject path")
+                    line_bytes = byte_object(body["lines"], "lines")
+                    length = len(line_bytes)
+                    if body["line_number"] is not None and (not integer(body["line_number"]) or body["line_number"] == 0):
+                        raise ValueError("line_number must be null or a positive integer")
+                    if not integer(body["absolute_offset"]) or not isinstance(body["submatches"], list):
+                        raise ValueError("invalid absolute_offset/submatches types")
+                    for submatch in body["submatches"]:
+                        if not isinstance(submatch, dict) or set(submatch) not in ({"match", "start", "end"}, {"match", "replacement", "start", "end"}):
+                            raise ValueError("invalid submatch shape")
+                        match_bytes = byte_object(submatch["match"], "submatch.match")
+                        if "replacement" in submatch:
+                            byte_object(submatch["replacement"], "submatch.replacement")
+                        if not integer(submatch["start"]) or not integer(submatch["end"]) or not submatch["start"] <= submatch["end"] <= length:
+                            raise ValueError("invalid submatch byte range")
+                        if match_bytes != line_bytes[submatch["start"]:submatch["end"]]:
+                            raise ValueError("submatch bytes disagree with the original lines byte range")
+                    active_printed += len(raw)
+                    total_printed += len(raw)
+                elif kind == "end":
+                    if set(body) != {"path", "binary_offset", "stats"} or body["path"] != active_path:
+                        raise ValueError("end shape or subject path")
+                    if body["binary_offset"] is not None and not integer(body["binary_offset"]):
+                        raise ValueError("binary_offset must be null or a nonnegative integer")
+                    stats(body["stats"])
+                    checks.append({"record": index, "type": kind, "actual_serialized_bytes": active_printed,
+                                   "reported_bytes_printed": body["stats"]["bytes_printed"]})
+                    active_path, active_printed = None, 0
+            records.append(record)
+        except (ValueError, TypeError, UnicodeError) as exc:
+            issues.append(f"record {index}: {exc}")
+    if data and (summaries != 1 or not records or records[-1].get("type") != "summary" or active_path is not None):
+        issues.append("JSON must end in exactly one summary with every begun subject closed")
+    if not data and returncode != 2:
+        issues.append("non-error JSON invocation must emit its summary")
+    for check in checks:
+        if check["actual_serialized_bytes"] != check["reported_bytes_printed"]:
+            issues.append(f"record {check['record']}: bytes_printed disagrees with actual begin/match/context serialization")
+    normalized = json.loads(json.dumps(records, ensure_ascii=True))
+    for record in normalized:
+        body = record["data"]
+        if isinstance(body.get("stats"), dict):
+            body["stats"].pop("elapsed", None)
+        if record["type"] == "summary":
+            body.pop("elapsed_total", None)
+    canonical = json.dumps(normalized, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return {"kind": "json", "valid": not issues, "issues": issues, "canonical": canonical,
+            "records": normalized, "serialized_byte_checks": checks}
+
+
+def output_comparison(result: dict, mode: str) -> dict:
+    data = result["stdout"]
+    if mode == "json" or (mode == "adaptive" and data.lstrip().startswith(b"{")):
+        return json_comparison(data, result["returncode"])
+    match = HUMAN_STATS.search(data)
+    if mode == "stats" or (mode == "adaptive" and match):
+        if match is None:
+            if result["returncode"] == 2 and not data:
+                return {"kind": "stats", "valid": True, "issues": [], "canonical": "error-empty"}
+            return {"kind": "stats", "valid": False, "issues": ["missing complete human stats block"], "canonical": ""}
+        counters = [int(value) for value in match.groups()[:6]]
+        prefix = data[:match.start()]
+        canonical = json.dumps({"prefix_base64": base64.b64encode(prefix).decode("ascii"), "counters": counters}, sort_keys=True)
+        return {"kind": "stats", "valid": True, "issues": [], "canonical": canonical,
+                "counters": dict(zip(("matches", "matched_lines", "files_with_matches", "files_searched", "bytes_printed", "bytes_searched"), counters))}
+    return {"kind": "bytes", "valid": True, "issues": [], "canonical": base64.b64encode(data).decode("ascii")}
+
+
+def comparison_description(value: dict) -> dict:
+    described = {key: item for key, item in value.items() if key not in ("canonical", "records")}
+    described["normalized_sha256"] = hashlib.sha256(value["canonical"].encode("utf-8")).hexdigest()
+    if "records" in value:
+        described["normalized_records"] = value["records"]
+    return described
+
+
 def emit(report: dict, output: str | None) -> None:
     rendered = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    # argv can round-trip an invalid Unix path via surrogateescape. Keep the
+    # report valid UTF-8 JSON while preserving those surrogate code units.
+    rendered = rendered.encode("utf-8", errors="backslashreplace").decode("utf-8")
     if output:
         path = Path(output)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1069,7 +1426,7 @@ def main() -> int:
     if args.random_cases < 0 or args.timeout <= 0:
         parser.error("--random-cases must be nonnegative and --timeout must be positive")
     started = time.perf_counter()
-    report = {"schema_version": 1, "suite_version": 7, "kind": "zgrep-ripgrep-differential",
+    report = {"schema_version": 1, "suite_version": 8, "kind": "zgrep-ripgrep-differential",
               "started_at_utc": utc_now()}
     try:
         zgrep, rg = executable(args.zgrep), executable(args.rg)
@@ -1086,7 +1443,7 @@ def main() -> int:
                 versions[name] = {"returncode": version["returncode"],
                                   "stdout": version["stdout"].decode("utf-8", errors="backslashreplace"),
                                   "stderr": version["stderr"].decode("utf-8", errors="backslashreplace")}
-            cases = (deterministic_cases(root) + stream_cases(root) + binary_cases(root) + filter_cases(root) + encoding_cases(root)
+            cases = (deterministic_cases(root) + stream_cases(root) + binary_cases(root) + filter_cases(root) + encoding_cases(root) + output_cases(root)
                      + randomized_cases(root, args.seed, args.random_cases))
             if args.case:
                 cases = [case for case in cases if any(text in case.name for text in args.case)]
@@ -1099,16 +1456,25 @@ def main() -> int:
                 environment = case_environment(base_environment, case.env)
                 reference = run([rg, *common, *case.args], root / case.cwd, args.timeout, case.input, environment)
                 actual = run([zgrep, *common, *case.args], root / case.cwd, args.timeout, case.input, environment)
+                reference_comparison = output_comparison(reference, case.comparison)
+                actual_comparison = output_comparison(actual, case.comparison)
                 passed = (not reference["timed_out"] and not actual["timed_out"]
                           and actual["returncode"] == reference["returncode"]
-                          and actual["stdout"] == reference["stdout"])
+                          and reference_comparison["valid"] and actual_comparison["valid"]
+                          and actual_comparison["kind"] == reference_comparison["kind"]
+                          and actual_comparison["canonical"] == reference_comparison["canonical"])
                 record = {"name": case.name, "category": case.category,
                           "args": list(case.args), "passed": passed,
                           "cwd": case.cwd, "env_overrides": case.env or {},
+                          "comparison": {"requested": case.comparison,
+                                         "rg": comparison_description(reference_comparison),
+                                         "zgrep": comparison_description(actual_comparison)},
                           "rg": describe_result(reference, not passed),
                           "zgrep": describe_result(actual, not passed)}
                 if case.input is not None:
                     record["stdin"] = {"bytes": len(case.input), "sha256": hashlib.sha256(case.input).hexdigest()}
+                if case.note:
+                    record["note"] = case.note
                 results.append(record)
                 if not passed:
                     failures.append(record)
@@ -1117,7 +1483,7 @@ def main() -> int:
                       "environment": {"python": sys.version.split()[0], "platform": sys.platform,
                                       "configuration_isolation": {name: base_environment[name] for name in
                                           ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT")}},
-                      "comparison": "exact stdout bytes and exit status; stderr diagnostic only",
+                      "comparison": "exact bytes or complete JSON/human stats with only durations removed; exit status exact; stderr diagnostic only",
                       "common_args": common,
                       "summary": {"total": len(cases), "passed": len(cases) - len(failures),
                                   "failed": len(failures),
@@ -1126,6 +1492,7 @@ def main() -> int:
                                   "binary": sum(c.name.startswith("binary-") for c in cases),
                                   "filters": sum(c.name.startswith("filters-") for c in cases),
                                   "encoding": sum(c.name.startswith("encoding-") for c in cases),
+                                  "output": sum(c.name.startswith("output-") for c in cases),
                                   "randomized": sum(c.category == "randomized" for c in cases),
                                   "seconds": time.perf_counter() - started},
                       "failures": failures, "cases": results})

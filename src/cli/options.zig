@@ -36,7 +36,11 @@ pub const Options = struct {
     input: zgrep.input.Options = .{ .mmap = .auto },
     binary_explicit: ?@FieldType(zgrep.SearchOptions, "binary") = null,
     walk: zgrep.walk.Options = .{ .custom_ignore_filenames = &.{".rgignore"} },
-    mode: enum { lines, count, count_matches, quiet, files_with, files_without, files } = .lines,
+    mode: enum { lines, json, count, count_matches, files_with, files_without, files } = .lines,
+    quiet: bool = false,
+    statistics: bool = false,
+    json_line_number: bool = true,
+    replacement: ?[]const u8 = null,
     filename: ?bool = null,
     line_number: bool = false,
     byte_offset: bool = false,
@@ -75,6 +79,44 @@ pub const Options = struct {
                 const split = std.mem.indexOfScalar(u8, arg, '=');
                 const name = arg[2..(split orelse arg.len)];
                 const inline_value = if (split) |i| arg[i + 1 ..] else null;
+                if (std.mem.eql(u8, name, "json")) {
+                    self.mode = .json;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-json")) {
+                    if (self.mode == .json) self.mode = .lines;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "stats")) {
+                    self.statistics = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-stats")) {
+                    self.statistics = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "quiet")) {
+                    self.quiet = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-quiet")) {
+                    self.quiet = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "replace")) {
+                    self.replacement = try value(args, inline_value);
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "line-number")) {
+                    self.line_number = true;
+                    self.json_line_number = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-line-number")) {
+                    self.line_number = false;
+                    self.json_line_number = false;
+                    continue;
+                }
                 if (std.mem.eql(u8, name, "encoding")) {
                     try selectEncoding(&self.search, try value(args, inline_value));
                     continue;
@@ -216,7 +258,7 @@ pub const Options = struct {
                 } else if (std.mem.eql(u8, name, "word-regexp")) self.match.word = true else if (std.mem.eql(u8, name, "line-regexp")) self.match.whole_line = true else if (std.mem.eql(u8, name, "invert-match")) self.search.invert = true else if (std.mem.eql(u8, name, "line-number")) self.line_number = true else if (std.mem.eql(u8, name, "no-line-number")) self.line_number = false else if (std.mem.eql(u8, name, "byte-offset")) self.byte_offset = true else if (std.mem.eql(u8, name, "column")) {
                     self.column = true;
                     self.line_number = true;
-                } else if (std.mem.eql(u8, name, "count")) self.mode = .count else if (std.mem.eql(u8, name, "count-matches")) self.mode = .count_matches else if (std.mem.eql(u8, name, "quiet")) self.mode = .quiet else if (std.mem.eql(u8, name, "files-with-matches")) self.mode = .files_with else if (std.mem.eql(u8, name, "files-without-match")) self.mode = .files_without else if (std.mem.eql(u8, name, "files")) self.mode = .files else if (std.mem.eql(u8, name, "with-filename")) self.filename = true else if (std.mem.eql(u8, name, "no-filename")) self.filename = false else if (std.mem.eql(u8, name, "only-matching")) self.only_matching = true else if (std.mem.eql(u8, name, "null")) self.null_filename = true else if (std.mem.eql(u8, name, "hidden")) self.walk.hidden = true else if (std.mem.eql(u8, name, "no-ignore")) self.walk.no_ignore = true else if (std.mem.eql(u8, name, "follow")) self.walk.follow = true else if (std.mem.eql(u8, name, "text")) self.search.binary = .text else if (std.mem.eql(u8, name, "crlf")) {
+                } else if (std.mem.eql(u8, name, "count")) self.mode = .count else if (std.mem.eql(u8, name, "count-matches")) self.mode = .count_matches else if (std.mem.eql(u8, name, "quiet")) self.quiet = true else if (std.mem.eql(u8, name, "files-with-matches")) self.mode = .files_with else if (std.mem.eql(u8, name, "files-without-match")) self.mode = .files_without else if (std.mem.eql(u8, name, "files")) self.mode = .files else if (std.mem.eql(u8, name, "with-filename")) self.filename = true else if (std.mem.eql(u8, name, "no-filename")) self.filename = false else if (std.mem.eql(u8, name, "only-matching")) self.only_matching = true else if (std.mem.eql(u8, name, "null")) self.null_filename = true else if (std.mem.eql(u8, name, "hidden")) self.walk.hidden = true else if (std.mem.eql(u8, name, "no-ignore")) self.walk.no_ignore = true else if (std.mem.eql(u8, name, "follow")) self.walk.follow = true else if (std.mem.eql(u8, name, "text")) self.search.binary = .text else if (std.mem.eql(u8, name, "crlf")) {
                     self.search.crlf = true;
                     self.match.crlf = true;
                 } else if (std.mem.eql(u8, name, "null-data")) self.search.terminator = 0 else if (std.mem.eql(u8, name, "multiline")) {
@@ -259,11 +301,17 @@ pub const Options = struct {
                         'w' => self.match.word = true,
                         'x' => self.match.whole_line = true,
                         'v' => self.search.invert = true,
-                        'n' => self.line_number = true,
-                        'N' => self.line_number = false,
+                        'n' => {
+                            self.line_number = true;
+                            self.json_line_number = true;
+                        },
+                        'N' => {
+                            self.line_number = false;
+                            self.json_line_number = false;
+                        },
                         'b' => self.byte_offset = true,
                         'c' => self.mode = .count,
-                        'q' => self.mode = .quiet,
+                        'q' => self.quiet = true,
                         'l' => self.mode = .files_with,
                         'L' => self.walk.follow = true,
                         'h' => self.help = true,
@@ -288,7 +336,7 @@ pub const Options = struct {
                             self.search.multiline = true;
                             self.match.multiline = true;
                         },
-                        'e', 'f', 'g', 't', 'T', 'E', 'A', 'B', 'C', 'm', 'j' => |flag| {
+                        'e', 'f', 'g', 't', 'T', 'E', 'r', 'A', 'B', 'C', 'm', 'j' => |flag| {
                             const v = try value(args, if (i + 1 < arg.len) arg[i + 1 ..] else null);
                             switch (flag) {
                                 'e' => {
@@ -303,6 +351,7 @@ pub const Options = struct {
                                 't' => try self.type_changes.append(self.allocator, .{ .select = v }),
                                 'T' => try self.type_changes.append(self.allocator, .{ .negate = v }),
                                 'E' => try selectEncoding(&self.search, v),
+                                'r' => self.replacement = v,
                                 'A' => self.search.after_context = try number(v),
                                 'B' => self.search.before_context = try number(v),
                                 'C' => {
@@ -345,9 +394,12 @@ pub const Options = struct {
         }
         self.match.terminator = self.search.terminator;
         self.match.banned_byte = if (self.search.binary == .text) null else 0;
-        self.search.count_matches = self.mode == .count_matches;
-        self.search.line_number = self.line_number or self.search.before_context > 0 or self.search.after_context > 0;
-        if (self.mode == .quiet or self.mode == .files_with) {
+        if (self.replacement) |template| {
+            if (!std.unicode.utf8ValidateSlice(template)) return error.InvalidReplacementUtf8;
+        }
+        self.search.count_matches = self.mode == .count_matches or (self.mode == .count and self.only_matching) or self.statistics or self.mode == .json;
+        self.search.line_number = self.line_number or self.mode == .json or self.search.before_context > 0 or self.search.after_context > 0;
+        if (!self.statistics and self.mode != .json and (self.quiet or self.mode == .files_with)) {
             self.search.max_count = @min(self.search.max_count orelse 1, 1);
             self.search.before_context = 0;
             self.search.after_context = 0;

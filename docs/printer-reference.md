@@ -262,6 +262,19 @@ numbers and transformed byte offsets. Only-matching repeats the match's start
 offset and column for each printed fragment. A template's backslash-n is
 literal; the table's two-line replacement argument contains an actual LF.
 
+The searcher uses a true multi-line strategy only when matcher metadata cannot
+exclude the terminator. `-U alpha`, `-U a*` and `-U ''` retain ordinary line
+printing, where a replacement containing LF has one source-line prelude.
+True multi-line searches merge adjacent matching source line ranges for standard
+replacement rendering. JSON then splits those ranges at boundaries not crossed
+by a submatch. Full standard output uses the first match's group-relative column
+for all transformed lines; `-U -o` omits zero-length transformed fragments.
+
+The multi-line maximum counts underlying matches before grouping, and successful
+finish still reports the full searched buffer. On `a\nb\na\nb\n` with
+`-U -m 1 'a\nb'`, only the first two lines are selected and `bytes_searched` is 8.
+This differs from the ordinary line strategy's finish count at a maximum.
+
 An empty pattern on `ab\n` with `-r X` prints `XaXbX\n`; on unterminated `ab`
 it prints `XaXb\n`. Adding `-o` prints three `X` lines for the terminated input
 and two for unterminated input. Preserve the current empty-match endpoint

@@ -18,6 +18,7 @@ pub const Options = struct {
     bom_sniffing: bool = true,
 };
 
+pub const GroupRange = struct { start: u64, end: u64 };
 pub const Event = struct {
     kind: enum { match, context, context_break, binary },
     bytes: []const u8 = "",
@@ -25,6 +26,11 @@ pub const Event = struct {
     byte_offset: u64 = 0,
     /// First match relative to bytes; absent for inverted matches.
     span: ?Span = null,
+    /// Complete, possibly adjacent source line range for one multiline sink
+    /// group, relative to the full decoded input. Printers may split it into
+    /// records according to actual crossing submatches. Absent on ordinary
+    /// lines and context events.
+    group: ?GroupRange = null,
 };
 
 pub const Sink = struct {

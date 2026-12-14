@@ -1,0 +1,354 @@
+{
+  "schema_version": 1,
+  "suite_version": 8,
+  "kind": "zgrep-ripgrep-differential",
+  "started_at_utc": "2026-12-14T17:14:37.133802Z",
+  "zgrep": "/home/passchaos/Work/ripgrep/target/release/rg",
+  "rg": "/home/passchaos/Work/ripgrep/target/release/rg",
+  "executables": {
+    "zgrep": {
+      "path": "/home/passchaos/Work/ripgrep/target/release/rg",
+      "sha256_start": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+      "sha256_end": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+      "unchanged": true
+    },
+    "rg": {
+      "path": "/home/passchaos/Work/ripgrep/target/release/rg",
+      "sha256_start": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+      "sha256_end": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+      "unchanged": true
+    }
+  },
+  "seed": 20261214,
+  "versions": {
+    "rg": {
+      "returncode": 0,
+      "stdout": "ripgrep 16.0.0 (rev 3e85c6c148)\n\nfeatures:-pcre2\nsimd(compile):+SSE2,+SSSE3,+AVX2\nsimd(runtime):+SSE2,+SSSE3,+AVX2\n\nPCRE2 is not available in this build of ripgrep.\n",
+      "stderr": ""
+    },
+    "zgrep": {
+      "returncode": 0,
+      "stdout": "ripgrep 16.0.0 (rev 3e85c6c148)\n\nfeatures:-pcre2\nsimd(compile):+SSE2,+SSSE3,+AVX2\nsimd(runtime):+SSE2,+SSSE3,+AVX2\n\nPCRE2 is not available in this build of ripgrep.\n",
+      "stderr": ""
+    }
+  },
+  "environment": {
+    "python": "3.12.3",
+    "platform": "linux",
+    "configuration_isolation": {
+      "HOME": "/tmp/zgrep-differential-s_3p257t/isolated/home",
+      "XDG_CONFIG_HOME": "/tmp/zgrep-differential-s_3p257t/isolated/xdg",
+      "GIT_CONFIG_GLOBAL": "/tmp/zgrep-differential-s_3p257t/isolated/empty-gitconfig",
+      "GIT_CONFIG_SYSTEM": "/tmp/zgrep-differential-s_3p257t/isolated/empty-gitconfig",
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_COUNT": "0"
+    }
+  },
+  "comparison": "exact bytes or complete JSON/human stats with only durations removed; exit status exact; stderr diagnostic only",
+  "common_args": [
+    "--color=never",
+    "--no-heading",
+    "--threads=1",
+    "--sort=path"
+  ],
+  "summary": {
+    "total": 2,
+    "passed": 2,
+    "failed": 0,
+    "deterministic": 2,
+    "stream": 0,
+    "binary": 0,
+    "filters": 0,
+    "encoding": 0,
+    "output": 2,
+    "randomized": 0,
+    "seconds": 0.09847763204015791
+  },
+  "failures": [],
+  "cases": [
+    {
+      "name": "output-regression-json-late-walk",
+      "category": "deterministic",
+      "args": [
+        "--json",
+        "alpha",
+        "output/late-walk"
+      ],
+      "passed": true,
+      "cwd": ".",
+      "env_overrides": {},
+      "comparison": {
+        "requested": "json",
+        "rg": {
+          "kind": "json",
+          "valid": true,
+          "issues": [],
+          "serialized_byte_checks": [
+            {
+              "record": 2,
+              "type": "end",
+              "actual_serialized_bytes": 257,
+              "reported_bytes_printed": 257
+            },
+            {
+              "record": 3,
+              "type": "summary",
+              "actual_serialized_bytes": 257,
+              "reported_bytes_printed": 257
+            }
+          ],
+          "normalized_sha256": "ed8f0486b92238feef9a6d70eebfac3f5a9d058c738d27e9c16dd8776ed26bdc",
+          "normalized_records": [
+            {
+              "type": "begin",
+              "data": {
+                "path": {
+                  "text": "output/late-walk/a.dat"
+                }
+              }
+            },
+            {
+              "type": "match",
+              "data": {
+                "path": {
+                  "text": "output/late-walk/a.dat"
+                },
+                "lines": {
+                  "text": "alpha\n"
+                },
+                "line_number": 1,
+                "absolute_offset": 0,
+                "submatches": [
+                  {
+                    "match": {
+                      "text": "alpha"
+                    },
+                    "start": 0,
+                    "end": 5
+                  }
+                ]
+              }
+            },
+            {
+              "type": "end",
+              "data": {
+                "path": {
+                  "text": "output/late-walk/a.dat"
+                },
+                "binary_offset": 80009,
+                "stats": {
+                  "searches": 1,
+                  "searches_with_match": 1,
+                  "bytes_searched": 65536,
+                  "bytes_printed": 257,
+                  "matched_lines": 1,
+                  "matches": 1
+                }
+              }
+            },
+            {
+              "data": {
+                "stats": {
+                  "bytes_printed": 257,
+                  "bytes_searched": 65536,
+                  "matched_lines": 1,
+                  "matches": 1,
+                  "searches": 1,
+                  "searches_with_match": 1
+                }
+              },
+              "type": "summary"
+            }
+          ]
+        },
+        "zgrep": {
+          "kind": "json",
+          "valid": true,
+          "issues": [],
+          "serialized_byte_checks": [
+            {
+              "record": 2,
+              "type": "end",
+              "actual_serialized_bytes": 257,
+              "reported_bytes_printed": 257
+            },
+            {
+              "record": 3,
+              "type": "summary",
+              "actual_serialized_bytes": 257,
+              "reported_bytes_printed": 257
+            }
+          ],
+          "normalized_sha256": "ed8f0486b92238feef9a6d70eebfac3f5a9d058c738d27e9c16dd8776ed26bdc",
+          "normalized_records": [
+            {
+              "type": "begin",
+              "data": {
+                "path": {
+                  "text": "output/late-walk/a.dat"
+                }
+              }
+            },
+            {
+              "type": "match",
+              "data": {
+                "path": {
+                  "text": "output/late-walk/a.dat"
+                },
+                "lines": {
+                  "text": "alpha\n"
+                },
+                "line_number": 1,
+                "absolute_offset": 0,
+                "submatches": [
+                  {
+                    "match": {
+                      "text": "alpha"
+                    },
+                    "start": 0,
+                    "end": 5
+                  }
+                ]
+              }
+            },
+            {
+              "type": "end",
+              "data": {
+                "path": {
+                  "text": "output/late-walk/a.dat"
+                },
+                "binary_offset": 80009,
+                "stats": {
+                  "searches": 1,
+                  "searches_with_match": 1,
+                  "bytes_searched": 65536,
+                  "bytes_printed": 257,
+                  "matched_lines": 1,
+                  "matches": 1
+                }
+              }
+            },
+            {
+              "data": {
+                "stats": {
+                  "bytes_printed": 257,
+                  "bytes_searched": 65536,
+                  "matched_lines": 1,
+                  "matches": 1,
+                  "searches": 1,
+                  "searches_with_match": 1
+                }
+              },
+              "type": "summary"
+            }
+          ]
+        }
+      },
+      "rg": {
+        "returncode": 0,
+        "stdout_bytes": 784,
+        "stdout_sha256": "21c5e09eabbc25b15ac7d82a8ee185e2dbf90ecbd5b33e6de9fa0ac3cbc386d2",
+        "seconds": 0.0023016310296952724,
+        "timed_out": false
+      },
+      "zgrep": {
+        "returncode": 0,
+        "stdout_bytes": 784,
+        "stdout_sha256": "efd7d9b402aad2a4e23bd18be6a47a6a5eb0393d62c3201a5a2677477edd6957",
+        "seconds": 0.001957876142114401,
+        "timed_out": false
+      }
+    },
+    {
+      "name": "output-regression-json-late-walk-quiet",
+      "category": "deterministic",
+      "args": [
+        "--json",
+        "-q",
+        "alpha",
+        "output/late-walk"
+      ],
+      "passed": true,
+      "cwd": ".",
+      "env_overrides": {},
+      "comparison": {
+        "requested": "json",
+        "rg": {
+          "kind": "json",
+          "valid": true,
+          "issues": [],
+          "serialized_byte_checks": [
+            {
+              "record": 0,
+              "type": "summary",
+              "actual_serialized_bytes": 0,
+              "reported_bytes_printed": 0
+            }
+          ],
+          "normalized_sha256": "f767231e0fc792eb2cb12b0f71a37a75a9c98adf7c6d51717629ab9d0e9f999a",
+          "normalized_records": [
+            {
+              "data": {
+                "stats": {
+                  "bytes_printed": 0,
+                  "bytes_searched": 65536,
+                  "matched_lines": 1,
+                  "matches": 1,
+                  "searches": 1,
+                  "searches_with_match": 1
+                }
+              },
+              "type": "summary"
+            }
+          ]
+        },
+        "zgrep": {
+          "kind": "json",
+          "valid": true,
+          "issues": [],
+          "serialized_byte_checks": [
+            {
+              "record": 0,
+              "type": "summary",
+              "actual_serialized_bytes": 0,
+              "reported_bytes_printed": 0
+            }
+          ],
+          "normalized_sha256": "f767231e0fc792eb2cb12b0f71a37a75a9c98adf7c6d51717629ab9d0e9f999a",
+          "normalized_records": [
+            {
+              "data": {
+                "stats": {
+                  "bytes_printed": 0,
+                  "bytes_searched": 65536,
+                  "matched_lines": 1,
+                  "matches": 1,
+                  "searches": 1,
+                  "searches_with_match": 1
+                }
+              },
+              "type": "summary"
+            }
+          ]
+        }
+      },
+      "rg": {
+        "returncode": 1,
+        "stdout_bytes": 263,
+        "stdout_sha256": "1b5426d299e4a369864a8e127aeafefe4b0fd0205d132a1cf4cfaa42e7123633",
+        "seconds": 0.0019013320561498404,
+        "timed_out": false
+      },
+      "zgrep": {
+        "returncode": 1,
+        "stdout_bytes": 263,
+        "stdout_sha256": "fb6df6fff41700793559ef7e3533be2cbac794162dfdda65fbe36e57120d682b",
+        "seconds": 0.001954865176230669,
+        "timed_out": false
+      }
+    }
+  ],
+  "binary_integrity_verified": true,
+  "finished_at_utc": "2026-12-14T17:14:37.232259Z",
+  "success": true
+}

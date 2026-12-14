@@ -14,15 +14,16 @@ and makes the script exit with `2`, even if the search outputs agreed.
 ## Targeted command surface
 
 The table describes behavior exercised by the differential suite. The saved
-suite 7 report passes all 1634 cases against ripgrep 16.0.0, including the 611
-earlier cases, named encodings, decoder boundaries and UTF-8 regressions. The
-initial run is preserved separately.
+[suite 8 report](evidence/printer-differential.json) passes all 1893 cases against
+ripgrep 16.0.0, retaining all 1634 earlier cases and adding 259 output cases.
+Initial reports remain separate from final evidence.
 
 | Area | Options and behavior |
 | --- | --- |
 | Patterns | Positional `PATTERN`, repeated `-e PATTERN`, `-f FILE` with one pattern per line, basic regular expressions, `-F` fixed strings |
 | Matching | `-i`, `-s`, `-S`, `-w`, `-x`, `-v` |
 | Output | Matching lines, `-n`, `-b`, `--column`, `-o`, `-c`, `--count-matches`, `-q`, `-l`, `--files-without-match` |
+| Replacement and structured output | `-r` / `--replace`, capture references, `--json`, `--stats`, mode ordering and complete JSON/statistics contracts |
 | File names | Multiple paths, `--no-filename` / `-I`, `--with-filename` / `-H`, `-0` NUL filename delimiters |
 | Context and limits | `-A N`, `-B N`, `-C N`, `-m N`; overlapping context is emitted once, disjoint groups use `--` |
 | Traversal | Directory recursion, `.gitignore` / `.ignore`, `-g GLOB`, `--hidden`, `--no-ignore`, `--files`, `-L` / `--follow`, explicit symlink paths |
@@ -231,6 +232,77 @@ python3 tools/differential.py --zgrep zig-out/bin/zgrep \
   --rg /home/passchaos/Work/ripgrep/target/release/rg \
   --random-cases 200 --output encoding-differential.json
 ```
+
+## Replacement, JSON and statistics additions
+
+Suite version 8 retains all 1634 earlier cases and adds 259 output cases, for
+1693 deterministic plus 200 randomized cases. The additions include 115
+replacement cases, 82 JSON/mode cases, 22 human-statistics cases, and 40
+regressions added after the first output run. Replacement coverage includes
+numbered and named captures, numbering across repeated `-e` patterns, optional
+and missing groups, empty matches, dollar/backslash grammar, actual LF in the
+replacement, variable-length `-o` output with transformed replacement offsets/columns,
+multiline matching, inverted context, invalid bytes and invalid Unix paths.
+
+Replacement references use the longest ASCII word after `$`: `$1a` looks up
+`1a`, while `${1}a` appends `a` to group 1. `$$` is a literal dollar, and
+backslash sequences remain literal. Empty or malformed braced references stay
+literal; valid but absent references expand to empty text. Rich capture names
+containing periods, brackets or non-ASCII characters are accepted by the
+reference regex parser, but their corresponding braced replacement strings are
+not ASCII word references and remain literal.
+
+JSON cases check all five record types, ordered subjects/records/submatches,
+text versus base64 byte objects, line-number nullability, original match ranges,
+replacement metadata, context/inversion, quiet statistics, adjacent spanning
+matches, max-count, binary offsets, errors, decoding/BOMs, invalid paths and
+global/scoped Unicode-disabled byte matching. The byte-mode cases remain gates
+for the reusable matcher. `--json -r` adds a replacement byte
+object to each submatch and preserves original lines and match offsets; `-o`
+does not trim JSON records. Quiet JSON emits only its summary with complete
+statistics. Count/list modes and JSON follow argument order.
+
+JSON comparison parses every JSON Lines object, rejects duplicate keys and
+non-JSON numeric constants, validates all record/statistics types, and compares
+the complete records with object-key order ignored. Only `stats.elapsed` and
+summary `data.elapsed_total` are removed, after validating their typed shapes.
+Record, path, base64, submatch and counter data remain intact in comparison and
+the saved normalized records. Submatch bytes must agree with their original
+line byte ranges.
+
+At each end record, `bytes_printed` is independently checked against the actual
+serialized byte lengths of that subject's begin/match/context records, including
+their LF terminators. Summary `bytes_printed` must equal the total across those
+records. End/summary records are excluded from that count, and reported values
+are never rewritten or normalized. Equivalent object-key order changes do not
+alter these lengths. Human statistics preserve the entire preceding stdout and
+all six integer counters, validate the complete reference footer shape, and
+ignore only the two elapsed-time numbers.
+
+The first [output report](evidence/printer-output-initial.json) recorded 212
+agreements across the original 217 output cases. Further regressions preserve
+ordinary versus true-multiline replacement behavior, adjacent spanning JSON
+records, after-context matching counters, m0's completely empty output, and
+terminated/unterminated dollar-anchor fallback. A complete reference-versus-
+reference run checks the new harness; it does not substitute for the final
+zgrep gate.
+The two additional late-binary directory cases distinguish normal JSON success
+after an emitted match from quiet JSON's binary-quit result, while retaining
+the same complete statistics.
+The complete 1891-case corpus and two additional late-binary JSON regressions passed rg 16-versus-rg 16 self-checks. Comparator
+mutation checks accept duration/key-order changes and reject altered counters,
+paths, submatches, extra fields, duplicate keys and malformed human statistics.
+
+```sh
+python3 tools/differential.py --zgrep zig-out/bin/zgrep \
+  --rg /home/passchaos/Work/ripgrep/target/release/rg \
+  --random-cases 200 --output output-differential.json
+```
+
+Use `--case output- --random-cases 0` for the 259 focused output cases.
+The final ReleaseFast zgrep gate passed 1893/1893, with unchanged executable
+hashes. Debug and ReleaseFast each passed 170/170 unit tests; see
+[printer validation](evidence/printer-validation.md) for results and limits.
 
 ## Differential validation
 

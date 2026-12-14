@@ -1,0 +1,354 @@
+const std = @import("std");
+const Matcher = @import("../matcher.zig").Matcher;
+const Span = @import("../matcher.zig").Span;
+const search = @import("../search/types.zig");
+const Event = search.Event;
+const SearchOptions = search.Options;
+const Replacer = @import("replacement.zig").Replacer;
+const View = @import("replacement.zig").View;
+const Iterator = @import("matches.zig").Iterator;
+pub const Options = struct {
+    search: SearchOptions = .{},
+    line_number: bool = false,
+    byte_offset: bool = false,
+    column: bool = false,
+    only_matching: bool = false,
+    null_filename: bool = false,
+    statistics: bool = false,
+};
+
+pub const Printer = struct {
+    writer: *std.Io.Writer,
+    options: Options,
+    path: []const u8,
+    filename: bool,
+    matcher: *Matcher,
+    inter_file_break: bool = false,
+    emitted: bool = false,
+    input: []const u8 = "",
+    replacer: ?*Replacer = null,
+    last_replacement_group: ?search.GroupRange = null,
+    last_statistics_group: ?search.GroupRange = null,
+    last_only_group: ?search.GroupRange = null,
+    matched_lines: u64 = 0,
+    matches: u64 = 0,
+    match_count: u64 = 0,
+    binary_offset: ?u64 = null,
+    binary_policy: @FieldType(SearchOptions, "binary") = .quit,
+
+    pub fn emit(context: ?*anyopaque, source_event: Event) !bool {
+        const self: *Printer = @ptrCast(@alignCast(context.?));
+        const event = source_event;
+        if (event.kind == .binary) {
+            self.binary_offset = event.byte_offset;
+            return true;
+        }
+        if (event.kind == .match and !self.options.search.invert and self.replacer != null) {
+            if (event.group) |group| {
+                if (self.last_replacement_group) |previous| {
+                    if (group.start >= previous.start and group.start < previous.end) return true;
+                }
+            }
+        }
+        if (event.kind == .match) self.match_count += 1;
+        if (event.kind == .match and self.options.statistics) {
+            self.matched_lines += if (event.group != null and self.replacer != null and !self.options.search.invert)
+                lineCount(self.input[@intCast(event.group.?.start)..@intCast(event.group.?.end)], self.options.search.terminator)
+            else
+                1;
+            if (!self.options.search.invert) try self.countMatches(event);
+        }
+        if (self.binary_offset != null) return event.kind == .context_break;
+        if (event.kind == .context_break) {
+            if (self.options.search.before_context > 0 or self.options.search.after_context > 0) {
+                try self.writer.writeAll("--");
+                try self.lineTerminator();
+            }
+            return true;
+        }
+        const separator: u8 = if (event.kind == .match) ':' else '-';
+        if (!self.emitted and self.inter_file_break) {
+            try self.writer.writeAll("--");
+            try self.lineTerminator();
+        }
+        self.emitted = true;
+        if (self.replacer) |replacer| {
+            if ((event.kind == .match and !self.options.search.invert) or (event.kind == .context and self.options.search.invert)) {
+                try self.replaced(event, replacer, separator);
+                return true;
+            }
+        }
+        if (self.options.only_matching and !self.options.search.invert and event.kind == .match) {
+            if (self.multiLine()) {
+                try self.multilineOnlyMatching(event);
+                return true;
+            }
+            var iterator = Iterator.init(self.matcher, event.bytes, self.options.search.terminator, self.options.search.crlf, terminated(event.bytes, self.options.search.terminator));
+            var printed = false;
+            while (try iterator.next()) |match| {
+                try self.prefix(event, separator, match.span.start);
+                try self.writer.writeAll(event.bytes[match.span.start..match.span.end]);
+                try self.lineTerminator();
+                printed = true;
+            }
+            if (printed) return true;
+            var fallback = event;
+            fallback.span = null;
+            try self.writeSource(fallback, separator, 0);
+            return true;
+        }
+        if (self.options.only_matching and !self.options.search.invert and event.kind == .context) return true;
+        var report = event;
+        if (self.options.column and event.kind == .match and !self.options.search.invert) {
+            var iterator = Iterator.init(self.matcher, event.bytes, self.options.search.terminator, self.options.search.crlf, terminated(event.bytes, self.options.search.terminator));
+            report.span = if (try iterator.next()) |match| match.span else null;
+            if (self.multiLine() and event.group != null) {
+                const group = event.group.?;
+                var full = Iterator.initRange(self.matcher, self.input, @intCast(group.start), @intCast(group.end), false);
+                report.span = if (try full.next()) |match| .{ .start = match.span.start - @as(usize, @intCast(group.start)), .end = match.span.end - @as(usize, @intCast(group.start)) } else null;
+            }
+        }
+        try self.writeSource(report, separator, if (report.span) |span| span.start else 0);
+        return true;
+    }
+
+    fn writeSource(self: *Printer, event: Event, separator: u8, start: usize) !void {
+        try self.prefix(event, separator, start);
+        try self.writer.writeAll(event.bytes);
+        if (event.bytes.len == 0 or event.bytes[event.bytes.len - 1] != self.options.search.terminator) try self.lineTerminator();
+    }
+
+    fn prefix(self: *Printer, event: Event, separator: u8, match_start: usize) !void {
+        if (self.filename) {
+            try self.writer.writeAll(self.path);
+            try self.writer.writeByte(if (self.options.null_filename) 0 else separator);
+        }
+        if (self.options.line_number) try self.writer.print("{d}{c}", .{ event.line_number, separator });
+        if (self.options.column and event.span != null and (event.kind == .match or self.options.search.invert)) try self.writer.print("{d}{c}", .{ match_start + 1, separator });
+        if (self.options.byte_offset) try self.writer.print("{d}{c}", .{ event.byte_offset + if (self.options.only_matching and !self.options.search.invert) match_start else @as(usize, 0), separator });
+    }
+
+    pub fn lineTerminator(self: *Printer) !void {
+        if (self.options.search.crlf and self.options.search.terminator == '\n') try self.writer.writeByte('\r');
+        try self.writer.writeByte(self.options.search.terminator);
+    }
+
+    pub fn finishBinary(self: *Printer, offset: ?u64) !void {
+        const binary_offset = offset orelse return;
+        if (self.match_count == 0) return;
+        if (self.filename) {
+            try self.writer.writeAll(self.path);
+            try self.writer.writeAll(": ");
+        }
+        if (self.binary_policy == .quit) try self.writer.writeAll("WARNING: stopped searching binary file after match") else try self.writer.writeAll("binary file matches");
+        try self.writer.print(" (found \"\\0\" byte around offset {d})\n", .{binary_offset});
+        self.emitted = true;
+    }
+
+    fn multilineOnlyMatching(self: *Printer, event: Event) !void {
+        const group = event.group orelse search.GroupRange{ .start = event.byte_offset, .end = event.byte_offset + event.bytes.len };
+        if (self.last_only_group) |previous| {
+            if (previous.start == group.start and previous.end == group.end) return;
+        }
+        self.last_only_group = group;
+        var iterator = Iterator.initRange(self.matcher, self.input, @intCast(group.start), @intCast(group.end), false);
+        var accepted = false;
+        while (try iterator.next()) |match| {
+            accepted = true;
+            const span = match.span;
+            if (span.start == span.end) continue;
+            const line_start = if (std.mem.lastIndexOfScalar(u8, self.input[0..span.start], self.options.search.terminator)) |i| i + 1 else 0;
+            var number = event.line_number;
+            for (self.input[@intCast(group.start)..line_start]) |byte| {
+                if (byte == self.options.search.terminator) number += 1;
+            }
+            var offset = span.start;
+            while (offset < span.end) {
+                const term = std.mem.indexOfScalarPos(u8, self.input[0..span.end], offset, self.options.search.terminator);
+                var end = if (term) |i| i else span.end;
+                if (self.options.search.crlf and end > offset and self.input[end - 1] == '\r') end -= 1;
+                const column = span.start - @as(usize, @intCast(group.start));
+                if (end > offset) {
+                    try self.prefix(.{ .kind = .match, .line_number = number, .byte_offset = group.start, .span = .{ .start = column, .end = column } }, ':', column);
+                    try self.writer.writeAll(self.input[offset..end]);
+                    try self.lineTerminator();
+                }
+                offset = if (term) |i| i + 1 else span.end;
+                number += 1;
+            }
+        }
+        if (!accepted) {
+            var fallback = event;
+            fallback.span = null;
+            try self.writeSource(fallback, ':', 0);
+        }
+    }
+
+    fn countMatches(self: *Printer, event: Event) !void {
+        if (event.group) |group| {
+            if (self.last_statistics_group) |previous| {
+                if (previous.start == group.start and previous.end == group.end) return;
+            }
+            self.last_statistics_group = group;
+            var iterator = Iterator.initRange(self.matcher, self.input, @intCast(group.start), @intCast(group.end), false);
+            while (try iterator.next()) |_| self.matches += 1;
+        } else {
+            var iterator = Iterator.init(self.matcher, event.bytes, self.options.search.terminator, self.options.search.crlf, terminated(event.bytes, self.options.search.terminator));
+            while (try iterator.next()) |_| self.matches += 1;
+        }
+    }
+
+    fn replaced(self: *Printer, event: Event, replacer: *Replacer, separator: u8) !void {
+        var report = event;
+        const view: View = if (self.multiLine() and event.kind == .match and event.group != null) blk: {
+            const group = event.group.?;
+            if (group.start > group.end or group.end > self.input.len) return error.InvalidMatchRange;
+            self.last_replacement_group = group;
+            report.byte_offset = group.start;
+            break :blk try replacer.renderRange(self.matcher, self.input, @intCast(group.start), @intCast(group.end), false);
+        } else try replacer.renderLine(self.matcher, event.bytes, terminated(event.bytes, self.options.search.terminator));
+        // Single-line printing keeps replacement LF bytes inside the same
+        // source-line prelude. Only a true multiline strategy splits them.
+        if (!self.multiLine() or event.kind == .context) {
+            if (self.options.only_matching and !self.options.search.invert and view.spans.len != 0) {
+                for (view.spans) |span| {
+                    try self.prefix(report, separator, span.start);
+                    try self.writer.writeAll(view.bytes[span.start..span.end]);
+                    try self.lineTerminator();
+                }
+            } else {
+                if (view.spans.len == 0) report.span = null;
+                try self.prefix(report, separator, if (view.spans.len != 0) view.spans[0].start else 0);
+                try self.writer.writeAll(view.bytes);
+                if (!terminated(view.bytes, self.options.search.terminator)) try self.lineTerminator();
+            }
+            return;
+        }
+        if (self.options.only_matching and !self.options.search.invert and view.spans.len != 0) {
+            for (view.spans) |span| {
+                if (span.start == span.end) continue;
+                const start = if (std.mem.lastIndexOfScalar(u8, view.bytes[0..span.start], self.options.search.terminator)) |i| i + 1 else 0;
+                var number = report.line_number;
+                for (view.bytes[0..start]) |byte| {
+                    if (byte == self.options.search.terminator) number += 1;
+                }
+                var offset = span.start;
+                while (true) {
+                    const term = std.mem.indexOfScalarPos(u8, view.bytes[0..span.end], offset, self.options.search.terminator);
+                    const end = term orelse span.end;
+                    const column = span.start;
+                    var part = report;
+                    part.line_number = number;
+                    part.byte_offset = report.byte_offset;
+                    part.span = .{ .start = column, .end = column };
+                    try self.prefix(part, separator, column);
+                    try self.writer.writeAll(view.bytes[offset..end]);
+                    try self.lineTerminator();
+                    if (term == null or end + 1 >= span.end) break;
+                    offset = end + 1;
+                    number += 1;
+                }
+            }
+            return;
+        }
+        var offset: usize = 0;
+        var number = report.line_number;
+        while (offset < view.bytes.len) {
+            const term = std.mem.indexOfScalarPos(u8, view.bytes, offset, self.options.search.terminator);
+            const end = if (term) |i| i + 1 else view.bytes.len;
+            var part = report;
+            part.line_number = number;
+            part.byte_offset = report.byte_offset + offset;
+            const column = if (view.spans.len != 0) view.spans[0].start else 0;
+            const found = view.spans.len != 0;
+            part.span = if (found) .{ .start = column, .end = column } else null;
+            try self.prefix(part, separator, column);
+            try self.writer.writeAll(view.bytes[offset..end]);
+            if (term == null) try self.lineTerminator();
+            offset = end;
+            number += 1;
+        }
+        if (view.bytes.len == 0) {
+            try self.prefix(report, separator, 0);
+            try self.lineTerminator();
+        }
+    }
+
+    fn multiLine(self: *const Printer) bool {
+        return self.options.search.multiline and self.matcher.canMatchTerminator(self.options.search.terminator);
+    }
+};
+
+fn terminated(bytes: []const u8, term: u8) bool {
+    return bytes.len > 0 and bytes[bytes.len - 1] == term;
+}
+fn lineCount(bytes: []const u8, term: u8) u64 {
+    var count: u64 = 0;
+    for (bytes) |byte| {
+        if (byte == term) count += 1;
+    }
+    if (bytes.len > 0 and !terminated(bytes, term)) count += 1;
+    return count;
+}
+
+fn expectPrinted(input: []const u8, patterns: []const []const u8, match_options: @import("../matcher.zig").Options, options: Options, template: ?[]const u8, expected: []const u8) !void {
+    var matcher = try Matcher.init(std.testing.allocator, patterns, match_options);
+    defer matcher.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var replacer: ?Replacer = null;
+    defer if (replacer) |*value| value.deinit();
+    if (template) |bytes| replacer = try Replacer.init(std.testing.allocator, bytes);
+    var printer = Printer{
+        .writer = &output.writer,
+        .matcher = &matcher,
+        .options = options,
+        .path = "a.txt",
+        .filename = false,
+        .input = input,
+        .replacer = if (replacer) |*value| value else null,
+    };
+    _ = try @import("../searcher.zig").Searcher.init(std.testing.allocator, options.search).searchDecodedSlice(&matcher, input, .{ .context = &printer, .emit = Printer.emit });
+    try std.testing.expectEqualStrings(expected, output.written());
+}
+
+test "standard single-line replacement LF keeps source prelude and transformed match offsets" {
+    const options = Options{ .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted("zz alpha xx alpha\nbeta\n", &.{"alpha"}, .{}, options, "X\nY", "1:4:0:zz X\nY xx X\nY\n");
+    var only = options;
+    only.only_matching = true;
+    try expectPrinted("zz alpha xx alpha\nbeta\n", &.{"alpha"}, .{}, only, "X\nY", "1:4:3:X\nY\n1:11:10:X\nY\n");
+    try expectPrinted("ab\n", &.{"a"}, .{ .multiline = true }, .{ .search = .{ .multiline = true }, .line_number = true }, "X\nY", "1:X\nYb\n");
+}
+
+test "standard true multiline replacement shares group prelude and skips empty replacement fragments" {
+    const options = Options{ .search = .{ .multiline = true }, .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted("zz alpha xx alpha\nbeta\n", &.{"$"}, .{ .multiline = true }, options, "X", "1:18:0:zz alpha xx alphaX\n2:18:19:betaX\n");
+    var only = options;
+    only.only_matching = true;
+    try expectPrinted("head\naaa\nbbb\ntail\n", &.{"aaa\\nbbb"}, .{ .multiline = true }, only, "X\nY", "2:1:5:X\n3:1:5:Y\n");
+    try expectPrinted("head\naaa\nbbb\ntail\n", &.{"aaa\\nbbb"}, .{ .multiline = true }, only, "", "");
+}
+
+test "standard physical EOF fallback omits unavailable column and multiline empty spans" {
+    const options = Options{ .only_matching = true, .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted("ab", &.{"$"}, .{}, options, null, "1:0:ab\n");
+    try expectPrinted("ab", &.{"$"}, .{}, options, "X", "1:0:ab\n");
+    var multi = options;
+    multi.search.multiline = true;
+    try expectPrinted("ab\n", &.{"$"}, .{ .multiline = true }, multi, null, "");
+    try expectPrinted("ab", &.{"$"}, .{ .multiline = true }, multi, null, "1:0:ab\n");
+}
+
+test "standard binary conversion counts its selected match before suppressing source output" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"alpha"}, .{});
+    defer matcher.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var printer = Printer{ .writer = &output.writer, .matcher = &matcher, .options = .{ .statistics = true }, .path = "a", .filename = false, .binary_policy = .convert };
+    _ = try Printer.emit(&printer, .{ .kind = .binary, .byte_offset = 5 });
+    try std.testing.expect(!try Printer.emit(&printer, .{ .kind = .match, .bytes = "alpha\x00tail\n", .line_number = 1, .span = .{ .start = 0, .end = 5 } }));
+    try std.testing.expectEqual(@as(u64, 1), printer.matched_lines);
+    try std.testing.expectEqual(@as(u64, 1), printer.matches);
+    try std.testing.expectEqualStrings("", output.written());
+}

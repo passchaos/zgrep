@@ -226,7 +226,7 @@ test "reader reads required after context and stops before a further failing rea
     const stats = try Searcher.init(std.testing.allocator, .{ .binary = .text, .max_count = 1, .after_context = 1 }).searchReader(&matcher, &reader.interface, .{ .buffer_size = 4 }, null);
     try std.testing.expectEqual(@as(usize, 3), reader.reads);
     try std.testing.expectEqual(@as(u64, 1), stats.matched_lines);
-    try std.testing.expectEqual(@as(u64, 8), stats.bytes_searched);
+    try std.testing.expectEqual(@as(u64, 4), stats.bytes_searched);
 }
 
 test "configured raw slice reader and already-decoded slice agree" {
@@ -294,4 +294,28 @@ test "search workspace frees the full grown allocation after a smaller active bu
     var short = std.Io.Reader.fixed("hit\n");
     try std.testing.expectEqual(@as(u64, 1), (try searcher.searchReaderWithWorkspace(&matcher, &short, .{ .buffer_size = 16 }, &workspace, null)).matched_lines);
     try std.testing.expectEqual(storage, workspace.buffer.ptr);
+}
+
+test "finish bytes distinguish satisfied after context from actual EOF" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"hit"}, .{});
+    defer matcher.deinit();
+    for ([_]struct { after: usize, input: []const u8, expected: u64 }{
+        .{ .after = 1, .input = "hit\nmiss\n", .expected = 4 },
+        .{ .after = 9, .input = "hit\nmiss\n", .expected = 9 },
+        .{ .after = 2, .input = "hit\nhit\nmiss\n", .expected = 8 },
+    }) |case| {
+        const searcher = Searcher.init(std.testing.allocator, .{ .max_count = 1, .after_context = case.after });
+        var reader = std.Io.Reader.fixed(case.input);
+        try std.testing.expectEqual(case.expected, (try searcher.searchReader(&matcher, &reader, .{}, null)).bytes_searched);
+        try std.testing.expectEqual(case.expected, (try searcher.searchDecodedSlice(&matcher, case.input, null)).bytes_searched);
+    }
+}
+
+test "multiline-safe literal retains incremental reader stop and raw byte budget" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"hit"}, .{ .multiline = true });
+    defer matcher.deinit();
+    var reader = std.Io.Reader.fixed("hit\nextra\n");
+    const stats = try Searcher.init(std.testing.allocator, .{ .multiline = true, .max_count = 1 }).searchReader(&matcher, &reader, .{ .buffer_size = 4, .max_bytes = .limited(4) }, null);
+    try std.testing.expectEqual(@as(u64, 1), stats.matched_lines);
+    try std.testing.expectEqual(@as(u64, 4), stats.bytes_searched);
 }

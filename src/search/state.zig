@@ -25,6 +25,7 @@ pub const State = struct {
     number: u64 = 1,
     offset: u64 = 0,
     stats: types.Stats = .{},
+    last_match_end: u64 = 0,
     done: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, options: types.Options, sink: ?types.Sink, copy_history: bool) !State {
@@ -43,6 +44,14 @@ pub const State = struct {
         var bytes: usize = 0;
         for (self.history[0..self.history_count]) |line| bytes +|= line.bytes.len;
         return bytes;
+    }
+
+    pub fn finish(self: *const State) types.Stats {
+        var result = self.stats;
+        if (self.options.max_count) |limit| {
+            if (self.done and self.after == 0 and result.match_groups >= limit and self.last_match_end != 0) result.bytes_searched = self.last_match_end;
+        }
+        return result;
     }
 
     /// Process a complete line or the final unterminated line. Borrowed bytes
@@ -110,6 +119,7 @@ pub const State = struct {
     }
 
     fn emit(self: *State, line: Line, kind: @FieldType(types.Event, "kind"), span: ?Span) !bool {
+        if (kind == .match) self.last_match_end = line.offset + line.bytes.len;
         if (self.sink) |sink| {
             if (self.last_emitted != 0 and line.number > self.last_emitted + 1) {
                 if (!try sink.emit(sink.context, .{ .kind = .context_break })) return self.stop();

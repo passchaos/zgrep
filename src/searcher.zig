@@ -8,6 +8,7 @@ const types = @import("search/types.zig");
 pub const Options = types.Options;
 pub const ReaderOptions = types.ReaderOptions;
 pub const Event = types.Event;
+pub const GroupRange = types.GroupRange;
 pub const Sink = types.Sink;
 pub const Stats = types.Stats;
 const State = @import("search/state.zig").State;
@@ -22,6 +23,7 @@ const Line = struct {
     content_end: usize,
     number: u64,
     span: ?Span = null,
+    group: ?types.GroupRange = null,
 };
 
 pub const Searcher = struct {
@@ -77,7 +79,7 @@ pub const Searcher = struct {
 
     fn searchReaderWithStorage(self: Searcher, matcher: *Matcher, reader: *std.Io.Reader, reader_options: ReaderOptions, workspace: ?*Workspace, sink: ?Sink) !Stats {
         if (self.options.max_count == 0) return .{};
-        if (self.options.multiline) {
+        if (self.options.multiline and matcher.canMatchTerminator(self.options.terminator)) {
             const bytes = try reader.allocRemaining(self.allocator, reader_options.max_bytes);
             defer self.allocator.free(bytes);
             var decoded = try @import("encoding.zig").decodeWithOptions(self.allocator, bytes, .{ .encoding = self.options.encoding, .bom_sniffing = self.options.bom_sniffing });
@@ -116,7 +118,7 @@ pub const Searcher = struct {
     }
 
     fn searchSliceCore(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
-        if (!self.options.multiline) {
+        if (!self.options.multiline or !matcher.canMatchTerminator(self.options.terminator)) {
             if (!self.options.invert and self.options.before_context == 0 and self.options.after_context == 0 and matcher.canSearchWhole(self.options.terminator)) return self.searchCandidates(matcher, input, sink);
             var state = try State.init(self.allocator, self.options, sink, false);
             defer state.deinit();
@@ -126,7 +128,7 @@ pub const Searcher = struct {
                 try state.push(matcher, input[line.start..line.end], line.end > line.content_end and input[line.end - 1] == self.options.terminator);
                 offset = line.end;
             }
-            return state.stats;
+            return state.finish();
         }
         return self.searchMulti(matcher, input, sink);
     }
@@ -141,19 +143,20 @@ pub const Searcher = struct {
         var last_emitted: u64 = 0;
         var offset: usize = 0;
         var number: u64 = 1;
-        var multi = MultiCursor{ .matcher = matcher, .input = input, .terminator = self.options.terminator };
+        var multi = MultiCursor{ .matcher = matcher, .input = input, .terminator = self.options.terminator, .max_count = if (self.options.invert) null else self.options.max_count };
         var group = try multi.next();
         var accepted_end: usize = 0;
         while (offset < input.len) : (number += 1) {
             var line = self.lineAt(input, offset, number);
             const content = input[line.start..line.content_end];
-            const limit_reached = if (self.options.max_count) |limit| stats.match_groups >= limit else false;
+            const limit_reached = if (self.options.max_count) |limit| (if (self.options.invert) stats.match_groups else stats.matches) >= limit else false;
             var found: ?Span = null;
             var occurrences: u64 = 0;
             while (group) |g| {
                 if (g.end > line.start) break;
                 group = try multi.next();
             }
+            if (limit_reached and found == null and after > 0) found = try matcher.find(content, 0);
             if (group) |g| {
                 if (g.start < line.end) {
                     found = .{ .start = @min(g.first.start -| line.start, content.len), .end = @min(g.first.end, line.content_end) -| line.start };
@@ -161,6 +164,11 @@ pub const Searcher = struct {
                 }
             }
             line.span = found;
+            if (found != null and !self.options.invert) {
+                if (group) |range| {
+                    if (range.start < line.end and range.end > line.start) line.group = .{ .start = range.start, .end = range.end };
+                }
+            }
             const continuing = self.options.multiline and !self.options.invert and line.start < accepted_end;
             const selected = continuing or (!limit_reached and ((found != null) != self.options.invert));
             if (selected) {
@@ -205,10 +213,10 @@ pub const Searcher = struct {
             }
             offset = line.end;
             stats.bytes_searched = offset;
-            if (self.options.max_count) |limit| {
-                if (stats.match_groups >= limit and after == 0 and offset >= accepted_end) return stats;
-            }
         }
+        // Multiline's full-buffer find reports exhaustion after reaching the
+        // raw-match limit, so finish still accounts for the complete input.
+        stats.bytes_searched = input.len;
         return stats;
     }
 
@@ -309,7 +317,7 @@ const BinarySink = struct {
 
 const Group = struct { start: usize, end: usize, first: Span, matches: u64 };
 
-/// Merge matches whose surrounding line ranges overlap. Keep just the next
+/// Merge matches whose surrounding line ranges overlap or are adjacent. Keep just the next
 /// unmatched span, so even dense multi-line searches use constant storage.
 const MultiCursor = struct {
     matcher: *Matcher,
@@ -318,6 +326,8 @@ const MultiCursor = struct {
     from: usize = 0,
     pending: ?Span = null,
     previous: ?Span = null,
+    max_count: ?u64 = null,
+    raw_matches: u64 = 0,
 
     fn take(self: *MultiCursor) !?Span {
         if (self.pending) |span| {
@@ -325,8 +335,12 @@ const MultiCursor = struct {
             return span;
         }
         while (self.from <= self.input.len) {
+            if (self.max_count) |limit| {
+                if (self.raw_matches >= limit) return null;
+            }
             if (self.previous != null and self.from == self.input.len and self.input.len > 0 and self.input[self.input.len - 1] != self.terminator) return null;
             const span = try self.matcher.find(self.input, self.from) orelse return null;
+            self.raw_matches += 1;
             self.from = nextOffset(self.input, span);
             const suppress = if (self.previous) |p| span.start == span.end and p.end == span.start and p.start != p.end else false;
             self.previous = span;
@@ -341,7 +355,8 @@ const MultiCursor = struct {
         const start = if (std.mem.lastIndexOfScalar(u8, self.input[0..first.start], self.terminator)) |i| i + 1 else 0;
         var group = Group{ .start = start, .end = self.lineEnd(first), .first = first, .matches = 1 };
         while (try self.take()) |span| {
-            if (span.start >= group.end) {
+            const line_start = if (std.mem.lastIndexOfScalar(u8, self.input[0..span.start], self.terminator)) |i| i + 1 else 0;
+            if (line_start > group.end) {
                 self.pending = span;
                 break;
             }
@@ -368,7 +383,7 @@ fn emitLine(sink: ?Sink, input: []const u8, line: Line, kind: @FieldType(Event, 
         if (last.* != 0 and line.number > last.* + 1) {
             if (!try s.emit(s.context, .{ .kind = .context_break })) return false;
         }
-        if (!try s.emit(s.context, .{ .kind = kind, .bytes = input[line.start..line.end], .line_number = line.number, .byte_offset = line.start, .span = span })) return false;
+        if (!try s.emit(s.context, .{ .kind = kind, .bytes = input[line.start..line.end], .line_number = line.number, .byte_offset = line.start, .span = span, .group = if (kind == .match) line.group else null })) return false;
     }
     last.* = line.number;
     return true;
@@ -436,11 +451,11 @@ test "multiline groups count once and max count preserves a complete group" {
     const input = "a\nb\na\nb\n";
     const all = try Searcher.init(std.testing.allocator, .{ .multiline = true, .count_matches = true }).searchSlice(&matcher, input, null);
     try std.testing.expectEqual(@as(u64, 4), all.matched_lines);
-    try std.testing.expectEqual(@as(u64, 2), all.match_groups);
+    try std.testing.expectEqual(@as(u64, 1), all.match_groups);
     try std.testing.expectEqual(@as(u64, 2), all.matches);
     const limited = try Searcher.init(std.testing.allocator, .{ .multiline = true, .max_count = 1 }).searchSlice(&matcher, input, null);
     try std.testing.expectEqual(@as(u64, 2), limited.matched_lines);
-    try std.testing.expectEqual(@as(u64, 4), limited.bytes_searched);
+    try std.testing.expectEqual(@as(u64, 8), limited.bytes_searched);
 }
 
 test "empty match iteration keeps terminator boundaries and suppresses repeated EOF" {
