@@ -18,7 +18,9 @@ pub const Input = struct {
 
     pub fn deinit(self: *Input, allocator: std.mem.Allocator) void {
         if (self.allocated) |bytes| allocator.free(bytes);
-        if (self.mapped) |bytes| std.posix.munmap(bytes);
+        if (self.mapped) |bytes| {
+            if (builtin.os.tag == .linux) std.posix.munmap(bytes) else unreachable;
+        }
         self.* = undefined;
     }
 

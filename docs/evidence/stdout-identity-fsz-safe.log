@@ -1,0 +1,8 @@
+Build Summary: 7/7 steps succeeded; 153/154 tests passed (1 skipped)
+test success
++- run test fsz-tests 134 pass, 1 skip (135 total) 2s MaxRSS:4M
+|  +- compile test fsz-tests ReleaseSafe native cached 8ms MaxRSS:40M
++- run test fsz-test-identity 12 pass (12 total) 2ms MaxRSS:4M
+|  +- compile test fsz-test-identity ReleaseSafe native success 8s MaxRSS:519M
++- run test fsz-integration-tests 7 pass (7 total) 50ms MaxRSS:4M
+   +- compile test fsz-integration-tests ReleaseSafe native cached 6ms MaxRSS:40M

@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
     });
     module.addImport("regexz", regexz);
     module.addImport("icuz", b.dependency("icuz", .{ .target = target, .optimize = optimize }).module("icuz"));
+    module.addImport("fsz_identity", b.dependency("fsz", .{ .target = target, .optimize = optimize }).module("identity"));
     const tests = b.addTest(.{
         .root_module = module,
         .filters = b.option([]const []const u8, "test-filter", "Filter unit tests") orelse &.{},

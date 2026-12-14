@@ -1,0 +1,25 @@
+{
+  "kind": "zgrep-encoding-malformed-differential",
+  "seed": 20261215,
+  "started_at_utc": "2026-12-14T22:16:09.131221Z",
+  "executables": {
+    "zgrep": "/home/passchaos/project-z/zgrep/zig-out/bin/zgrep",
+    "rg": "/home/passchaos/Work/ripgrep/target/release/rg"
+  },
+  "sha256_start": {
+    "zgrep": "be7bc50f782d8a971832b30d608bc592ad9b1b704c45b2671900e910a26d10ce",
+    "rg": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d"
+  },
+  "failures": [],
+  "sha256_end": {
+    "zgrep": "be7bc50f782d8a971832b30d608bc592ad9b1b704c45b2671900e910a26d10ce",
+    "rg": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d"
+  },
+  "binary_integrity_verified": true,
+  "finished_at_utc": "2026-12-14T22:16:11.626386Z",
+  "summary": {
+    "total": 900,
+    "passed": 900,
+    "failed": 0
+  }
+}

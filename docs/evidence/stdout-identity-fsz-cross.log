@@ -1,0 +1,22 @@
+Build Summary: 21/21 steps succeeded
+check-cross success
++- compile test_obj fsz-cross-identity-aarch64-macos Debug aarch64-macos success 376ms MaxRSS:122M
++- compile lib fsz-cross-aarch64-macos Debug aarch64-macos cached 4ms MaxRSS:40M
++- compile test_obj fsz-cross-unit-aarch64-macos Debug aarch64-macos cached 4ms MaxRSS:40M
++- compile test_obj fsz-cross-integration-aarch64-macos Debug aarch64-macos cached 6ms MaxRSS:36M
++- compile test_obj fsz-cross-identity-x86_64-windows-gnu Debug x86_64-windows-gnu success 432ms MaxRSS:132M
++- compile lib fsz-cross-x86_64-windows-gnu Debug x86_64-windows-gnu cached 7ms MaxRSS:36M
++- compile test_obj fsz-cross-unit-x86_64-windows-gnu Debug x86_64-windows-gnu cached 6ms MaxRSS:40M
++- compile test_obj fsz-cross-integration-x86_64-windows-gnu Debug x86_64-windows-gnu cached 5ms MaxRSS:40M
++- compile test_obj fsz-cross-identity-x86_64-linux-gnu Debug x86_64-linux-gnu success 184ms MaxRSS:101M
++- compile lib fsz-cross-x86_64-linux-gnu Debug x86_64-linux-gnu cached 7ms MaxRSS:35M
++- compile test_obj fsz-cross-unit-x86_64-linux-gnu Debug x86_64-linux-gnu cached 6ms MaxRSS:39M
++- compile test_obj fsz-cross-integration-x86_64-linux-gnu Debug x86_64-linux-gnu cached 6ms MaxRSS:39M
++- compile test_obj fsz-cross-identity-aarch64-linux-gnu Debug aarch64-linux-gnu success 461ms MaxRSS:130M
++- compile lib fsz-cross-aarch64-linux-gnu Debug aarch64-linux-gnu cached 4ms MaxRSS:40M
++- compile test_obj fsz-cross-unit-aarch64-linux-gnu Debug aarch64-linux-gnu cached 5ms MaxRSS:40M
++- compile test_obj fsz-cross-integration-aarch64-linux-gnu Debug aarch64-linux-gnu cached 6ms MaxRSS:40M
++- compile test_obj fsz-cross-identity-riscv64-linux-gnu Debug riscv64-linux-gnu success 436ms MaxRSS:129M
++- compile lib fsz-cross-riscv64-linux-gnu Debug riscv64-linux-gnu cached 4ms MaxRSS:40M
++- compile test_obj fsz-cross-unit-riscv64-linux-gnu Debug riscv64-linux-gnu cached 3ms MaxRSS:40M
++- compile test_obj fsz-cross-integration-riscv64-linux-gnu Debug riscv64-linux-gnu cached 6ms MaxRSS:40M

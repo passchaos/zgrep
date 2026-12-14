@@ -3,6 +3,7 @@ const zgrep = @import("zgrep");
 const Options = @import("options.zig").Options;
 const file_search = @import("file_search.zig");
 const parallel = @import("parallel.zig");
+const stdout_identity = @import("stdout_identity.zig");
 const diagnostic = file_search.diagnostic;
 const diagnosticLine = file_search.diagnosticLine;
 
@@ -85,6 +86,7 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
         implicit_cwd = options.mode == .files or !(try isReadableStdin(init.io));
         try options.paths.append(allocator, if (implicit_cwd) "." else "-");
     }
+    if (options.mode != .files) options.walk.exclude_file = try stdout_identity.get(output.file, init.io);
     var filename = options.filename orelse (options.paths.items.len > 1);
     var directory_root = false;
     for (options.paths.items) |path| {
@@ -274,4 +276,5 @@ test {
     _ = @import("file_output.zig");
     _ = @import("options.zig");
     _ = @import("parallel.zig");
+    _ = @import("stdout_identity.zig");
 }

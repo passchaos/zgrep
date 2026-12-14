@@ -1,0 +1,44 @@
+aarch64-macos 0
+
+x86_64-windows-gnu 0
+
+x86_64-linux-gnu 0
+
+aarch64-linux-gnu 0
+
+riscv64-linux-gnu 0
+
+x86_64-freebsd 0
+
+x86_64-netbsd 0
+
+x86_64-openbsd 0
+
+x86_64-dragonfly 0
+
+watch-4 0
+Build Summary: 3/3 steps succeeded; 71/71 tests passed
+test-watch success
++- run test fsz-test-watch 71 pass (71 total) 2s MaxRSS:7M
+   +- compile test fsz-test-watch Debug native success 287ms MaxRSS:169M
+
+
+lock-4 0
+Build Summary: 3/3 steps succeeded; 24/24 tests passed
+test-lock success
++- run test fsz-test-lock 24 pass (24 total) 47ms MaxRSS:4M
+   +- compile test fsz-test-lock Debug native success 251ms MaxRSS:156M
+
+
+watch-5 0
+Build Summary: 3/3 steps succeeded; 71/71 tests passed
+test-watch success
++- run test fsz-test-watch 71 pass (71 total) 2s MaxRSS:7M
+   +- compile test fsz-test-watch Debug native cached 7ms MaxRSS:40M
+
+
+lock-5 0
+Build Summary: 3/3 steps succeeded; 24/24 tests passed
+test-lock success
++- run test fsz-test-lock 24 pass (24 total) 50ms MaxRSS:4M
+   +- compile test fsz-test-lock Debug native cached 4ms MaxRSS:40M

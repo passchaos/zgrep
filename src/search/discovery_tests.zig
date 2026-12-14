@@ -57,6 +57,29 @@ test "dynamic directory and file tasks preserve independent sibling ignore scope
     }
 }
 
+test "identity exclusion applies to dynamic worker files and keeps explicit file jobs" {
+    const identity = @import("fsz_identity");
+    const allocator = std.testing.allocator;
+    var fixture = try Fixture.init(allocator);
+    defer fixture.deinit(allocator);
+    try fixture.file("out", "hit\n");
+    try fixture.file("input", "hit\n");
+    try fixture.directory.dir.hardLink("out", fixture.directory.dir, "hard", std.testing.io, .{});
+    const target = try identity.fromPath(fixture.directory.dir, std.testing.io, "out");
+    const explicit = try std.fs.path.join(allocator, &.{ fixture.root, "out" });
+    defer allocator.free(explicit);
+    for ([_]usize{ 1, 4 }) |workers| {
+        const report = try discovery.searchRoots(allocator, std.testing.io, &.{"hit"}, &.{fixture.root}, .{ .parallel = .{ .workers = workers }, .walk = .{ .no_ignore = true, .exclude_file = target }, .queue_capacity = 1 }, null);
+        try std.testing.expectEqual(@as(usize, 1), report.completed);
+        try std.testing.expectEqual(@as(usize, 1), report.discovered);
+        try std.testing.expectEqual(@as(usize, 0), report.failed);
+        try std.testing.expect(report.any_match);
+        const roots = try discovery.searchRoots(allocator, std.testing.io, &.{"hit"}, &.{ explicit, fixture.root }, .{ .parallel = .{ .workers = workers }, .walk = .{ .exclude_file = target } }, null);
+        try std.testing.expectEqual(@as(usize, 2), roots.completed);
+        try std.testing.expectEqual(@as(usize, 0), roots.failed);
+    }
+}
+
 test "dynamic files in one directory run on separate reusable workers" {
     const Context = struct {
         entered: std.atomic.Value(usize) = .init(0),

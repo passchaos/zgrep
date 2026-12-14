@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const FileIdentity = @import("fsz_identity").Identity;
 pub const Options = struct {
     /// Sort each directory before descent. Parallel discovery uses false.
     sort: bool = true,
@@ -19,6 +20,9 @@ pub const Options = struct {
     ignore_files: []const []const u8 = &.{},
     environment: ?*const std.process.Environ.Map = null,
     types: ?*const @import("../types.zig").Types = null,
+    /// Exclude this file after normal filtering. Explicit file roots and stdin
+    /// bypass this exclusion. The caller decides whether listings use it.
+    exclude_file: ?FileIdentity = null,
 };
 
 pub const Issue = struct { path: []const u8, err: anyerror, line: ?usize = null, fatal: bool = true };

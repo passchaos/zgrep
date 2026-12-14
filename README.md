@@ -2,7 +2,7 @@
 
 使用 Zig 0.16 编写的搜索库，目标是对齐 ripgrep 的核心搜索功能，并通过可重复的基准证明性能超越。当前是正在开发的实现，尚未达到全部功能与性能目标。
 
-正则引擎复用同级 `regexz`，UTF-16 解码复用 `icuz`。`glob`、忽略规则、搜索事件和文件遍历在检查 `~/project-z` 后新增；这些模块提供搜索特有的语义，不重复实现正则或 Unicode 数据库。
+正则引擎复用同级 `regexz`，UTF-16 解码复用 `icuz`，文件身份复用 `fsz` 的独立 `identity` 模块。`glob`、忽略规则、搜索事件和文件遍历在检查 `~/project-z` 后新增；这些模块提供搜索特有的语义，不重复实现正则、Unicode 数据库或文件身份原语。
 
 显式编码复用 `icuz.charset.Decoder`，提供完整 WHATWG 的 222 个标签和 39 种编码；CJK 映射表继续由 `icuz` 提供。`-E auto` 自动处理 BOM，`-E none` 保留原始字节，`--no-encoding` 恢复自动模式。显式 UTF-8 会替换非法序列，自动 UTF-8 保留原始字节。
 
@@ -23,7 +23,7 @@ python3 tools/differential.py --output docs/evidence/differential.json
 python3 tools/benchmark.py --samples 7 --output docs/evidence/benchmark.json
 ```
 
-`build.zig.zon` 使用相对路径依赖，要求 `../regexz` 与 `../icuz` 存在。调用者通过 `dependency.module("zgrep")` 引入库；命令行入口用于验证和基准。
+`build.zig.zon` 使用相对路径依赖，要求 `../regexz`、`../icuz` 与 `../fsz` 存在。调用者通过 `dependency.module("zgrep")` 引入库；命令行入口用于验证和基准。
 
 ```zig
 const std = @import("std");
@@ -69,6 +69,6 @@ pub fn main(init: std.process.Init) !void {
 | `cli/` | 参数、输出接线与错误报告 |
 | `tools/` | 与 ripgrep 的差分和交替顺序性能基准 |
 
-当前 Debug/ReleaseFast 各通过 248 项库单测，CLI 通过 14 项单测；对 rg 16 的目录发现差分 2512/2512、核心搜索差分 2093/2093、输出差分 1056/1056、编码检查 900/900、流式输入门禁 15/15 全部通过。16,384 个文件在 1 MiB 活跃分配预算下完成排序单工作者与四工作者搜索。固定 CPU 4–7、七次三组轮换的二十项目录/真实源码基准中，中位数领先 rg 1.04–2.26 倍；对上一版仍有少数约 1–4% 的负结果，全部保留。见 [目录验收记录](docs/evidence/discovery-validation.md)。此前 `30b118b` 的九场景纯搜索库基准领先 1.25–2.66 倍，作为其版本证据保留。当前结论限定于本机及所列暖缓存语料；stdout 身份过滤、更广正则/ignore 边界、冷缓存和其他平台仍需完成，整体目标继续推进。
+当前 Debug/ReleaseFast 各通过 252 项库单测，CLI 通过 16 项单测；stdout实盘差分536/536、目录发现2512/2512、核心搜索2093/2093、输出1056/1056、编码900/900、输入内存15/15全部通过。递归搜索跳过stdout目标及其别名，显式文件/stdin和files模式保留；`walk.Options.exclude_file`可由库调用者配置。固定CPU4–7、七次交替的12组实盘输出基准中，中位数领先rg1.29–2.28倍；20组普通pipe/真实源码基准领先1.04–2.23倍，对061f9da仍有少数约1–5.5%负样本，完整保留。见[身份过滤验收记录](docs/evidence/stdout-identity-validation.md)。此前目录1MiB/16384文件门禁和30b118b的九项纯搜索性能保留为对应版本证据。Windows/macOS整体编译链接已通过，runtime证据仍为Linux；更广正则/ignore边界、规则密集性能、冷缓存和其他平台仍需推进，整体目标继续保持active。
 
 当前结论见 [输出与捕获验证](docs/evidence/printer-validation.md)；[编码与工作区验证](docs/evidence/encoding-validation.md)、[过滤阶段](docs/evidence/filters-validation.md)、[流式阶段](docs/evidence/stream-validation.md) 和 [初版基线](docs/evidence/validation.md) 保留其各自版本和语料证据。功能矩阵和测试范围见 [docs/parity.md](docs/parity.md)，完整目标及剩余工作见 [docs/roadmap.md](docs/roadmap.md)。当前不承诺完整的 ripgrep 参数兼容、所有正则语义或所有场景都更快。

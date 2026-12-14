@@ -1,0 +1,14 @@
+x86_64-windows-gnu 0
+Build Summary: 4/4 steps succeeded
+install cached
++- install zgrep cached
+   +- compile exe zgrep Debug x86_64-windows-gnu cached 5ms MaxRSS:40M
+      +- options cached
+
+
+aarch64-macos 0
+Build Summary: 4/4 steps succeeded
+install cached
++- install zgrep cached
+   +- compile exe zgrep Debug aarch64-macos cached 8ms MaxRSS:40M
+      +- options cached

@@ -100,6 +100,11 @@ pub const Options = struct {
                     self.statistics = false;
                     continue;
                 }
+                if (std.mem.eql(u8, name, "no-config")) {
+                    if (inline_value != null) return error.UnsupportedOption;
+                    // This CLI does not load a ripgrep configuration file.
+                    continue;
+                }
                 if (std.mem.eql(u8, name, "quiet")) {
                     self.quiet = true;
                     continue;

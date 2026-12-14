@@ -191,6 +191,7 @@ def sources(zgrep_source: Path, rg_source: Path, regexz_source: Path) -> dict:
     snapshots = {"zgrep": source_snapshot(zgrep_source, (".zig",), ("build.zig.zon",)),
                  "regexz": source_snapshot(regexz_source, (".zig",), ("build.zig.zon",)),
                  "icuz": source_snapshot(zgrep_source.parent / "icuz", (".zig",), ("build.zig.zon",)),
+                 "fsz": source_snapshot(zgrep_source.parent / "fsz", (".zig",), ("build.zig.zon",)),
                  "rg": source_snapshot(rg_source, (".rs",), ("Cargo.toml", "Cargo.lock"))}
     tool_root = Path(__file__).resolve().parent
     entries = [{"path_base64": path_key(name), "bytes": (tool_root / name).stat().st_size,

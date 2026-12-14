@@ -6,6 +6,7 @@
     .dependencies = .{
         .regexz = .{ .path = "../regexz" },
         .icuz = .{ .path = "../icuz" },
+        .fsz = .{ .path = "../fsz" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "tools", "docs", "README.md", "LICENSE" },
 }

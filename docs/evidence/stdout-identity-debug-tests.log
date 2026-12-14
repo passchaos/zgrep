@@ -1,0 +1,5 @@
+Build Summary: 4/4 steps succeeded; 252/252 tests passed
+test success
++- run test 252 pass (252 total) 3s MaxRSS:16M
+   +- compile test Debug native success 693ms MaxRSS:295M
+      +- options cached

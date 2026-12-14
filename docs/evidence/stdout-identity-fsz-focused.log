@@ -1,0 +1,4 @@
+Build Summary: 3/3 steps succeeded; 12/12 tests passed
+test-identity success
++- run test fsz-test-identity 12 pass (12 total) 3ms MaxRSS:4M
+   +- compile test fsz-test-identity Debug native success 246ms MaxRSS:152M

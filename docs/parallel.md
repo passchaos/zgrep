@@ -99,6 +99,10 @@ std.debug.assert(report.completed <= report.discovered);
 `RootOptions.walk` 复用 `walk.Options` 的过滤语义。`issues` 是可选 `walk.IssueSink`，
 路径只在回调中有效；回调返回 false 请求全局停止，返回错误会在工作者 join 后传播。
 普通文件搜索错误和 fatal 遍历错误计入 `failed`，规则警告仅通过回调报告。
+`walk.Options.exclude_file` 接受 `zgrep.FileIdentity`，在普通过滤后排除同一设备/inode
+的递归文件。`zgrep.file_identity.fromFile` / `fromPath` 复用 `fsz`；显式文件根和
+stdin绕过这项排除。CLI仅对搜索模式的普通stdout磁盘文件自动设置，files模式和
+普通pipe输出不设置。完整边界与实盘门禁见[身份过滤说明](stdout-identity.md)。
 处理器接收的动态文件路径也只在该次回调内有效，需要保留时由处理器自行复制。
 
 目录和文件任务共用 `std.Io.Queue`，默认最多 64 个待处理任务。满队列不阻塞生产者，

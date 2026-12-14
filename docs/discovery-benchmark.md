@@ -70,7 +70,7 @@ recorded rather than assumed.
 reference source manifest and its `crates` corpus. `--regexz-source` defaults to
 `/home/passchaos/project-z/regexz` and selects its source manifest and `src`
 corpus. `--zgrep-source` defaults to the repository containing the tool; its
-sibling `icuz` is included as a dependency source. These options identify
+siblings `icuz` and `fsz` are included as dependency sources. These options identify
 source roots, not executable paths. `--rg`, `--zgrep` and `--before` independently
 select the binaries. Missing `--before` is a hard error; the tool never drops
 the baseline group or substitutes the current binary.

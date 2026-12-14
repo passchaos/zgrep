@@ -7,6 +7,7 @@ pub const Issue = model.Issue;
 pub const FileList = model.FileList;
 pub const Sink = model.Sink;
 pub const IssueSink = model.IssueSink;
+pub const FileIdentity = model.FileIdentity;
 pub const collect = implementation.collect;
 const Decision = implementation.Decision;
 const overridePath = implementation.overridePath;
@@ -129,14 +130,14 @@ test "walker follows links, reports loops and broken links, and releases the anc
     try std.testing.expectEqual(@as(usize, 4), followed.paths.items.len);
     try std.testing.expect(testHasPath(&followed, root, "dir-link/child.txt"));
     try std.testing.expect(testHasPath(&followed, root, "file-link.txt"));
-    try std.testing.expectEqual(@as(usize, 2), followed.issues.items.len);
+    try std.testing.expectEqual(@as(usize, 1), followed.issues.items.len);
     var found_loop = false;
     var found_broken = false;
     for (followed.issues.items) |issue| {
         found_loop = found_loop or issue.err == error.SymLinkLoop;
         found_broken = found_broken or issue.err == error.FileNotFound;
     }
-    try std.testing.expect(found_loop and found_broken);
+    try std.testing.expect(found_loop and !found_broken);
 
     const explicit_file = try std.fs.path.join(allocator, &.{ root, "file-link.txt" });
     defer allocator.free(explicit_file);
@@ -166,6 +167,104 @@ test "walker follows ordinary descendants of valid aliases while pruning link ed
     try std.testing.expectEqual(@as(usize, 5), files.paths.items.len);
     try std.testing.expect(testHasPath(&files, root, "alias/up/nested/child.txt"));
     for (files.issues.items) |issue| try std.testing.expectEqual(error.SymLinkLoop, issue.err);
+}
+
+test "identity exclusion skips target hard links and followed aliases but preserves explicit roots" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const identity = @import("fsz_identity");
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    try testFile(tmp.dir, "out", "needle\n");
+    try testFile(tmp.dir, "input", "needle\n");
+    try tmp.dir.hardLink("out", tmp.dir, "hard", std.testing.io, .{});
+    try tmp.dir.symLink(std.testing.io, "out", "alias", .{});
+    const target = try identity.fromPath(tmp.dir, std.testing.io, "out");
+    var ordinary = try collect(allocator, std.testing.io, &.{root}, .{ .no_ignore = true, .exclude_file = target });
+    defer ordinary.deinit();
+    try std.testing.expectEqual(@as(usize, 1), ordinary.paths.items.len);
+    try std.testing.expect(testHasPath(&ordinary, root, "input"));
+    var followed = try collect(allocator, std.testing.io, &.{root}, .{ .no_ignore = true, .follow = true, .exclude_file = target, .globs = &.{ "out", "hard", "alias", "input" } });
+    defer followed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), followed.paths.items.len);
+    try std.testing.expectEqual(@as(usize, 0), followed.issues.items.len);
+    const out = try std.fs.path.join(allocator, &.{ root, "out" });
+    defer allocator.free(out);
+    var explicit = try collect(allocator, std.testing.io, &.{ out, "-", root }, .{ .exclude_file = target });
+    defer explicit.deinit();
+    try std.testing.expectEqual(@as(usize, 3), explicit.paths.items.len);
+    try std.testing.expectEqualStrings(out, explicit.paths.items[0]);
+    try std.testing.expectEqualStrings("-", explicit.paths.items[1]);
+    var wrong_device = target;
+    wrong_device.device ^= 1;
+    var distinct = try collect(allocator, std.testing.io, &.{root}, .{ .no_ignore = true, .exclude_file = wrong_device });
+    defer distinct.deinit();
+    try std.testing.expectEqual(@as(usize, 3), distinct.paths.items.len);
+    try std.testing.checkAllAllocationFailures(allocator, identityAllocationWalk, .{ root, target });
+}
+
+fn identityAllocationWalk(allocator: std.mem.Allocator, root: []const u8, target: FileIdentity) !void {
+    var files = try collect(allocator, std.testing.io, &.{root}, .{ .no_ignore = true, .follow = true, .exclude_file = target });
+    defer files.deinit();
+    try std.testing.expectEqual(@as(usize, 1), files.paths.items.len);
+    try std.testing.expectEqual(@as(usize, 0), files.issues.items.len);
+    try std.testing.expect(testHasPath(&files, root, "input"));
+}
+
+test "identity exclusion follows ordinary filters and reports lookup errors without losing files" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const identity = @import("fsz_identity");
+    const Fault = struct {
+        var dir: ?std.Io.Dir = null;
+        var remove: bool = false;
+        var cancel: bool = false;
+        var calls: usize = 0;
+        fn check(userdata: ?*anyopaque) std.Io.Cancelable!void {
+            calls += 1;
+            if (cancel) return error.Canceled;
+            if (remove) {
+                remove = false;
+                dir.?.deleteFile(std.testing.io, "candidate") catch unreachable;
+            }
+            return std.testing.io.vtable.checkCancel(userdata);
+        }
+    };
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    try testFile(tmp.dir, "candidate", "needle\n");
+    try testFile(tmp.dir, "other", "needle\n");
+    var target = try identity.fromPath(tmp.dir, std.testing.io, "candidate");
+    var vtable = std.testing.io.vtable.*;
+    vtable.checkCancel = Fault.check;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    Fault.dir = tmp.dir;
+    defer {
+        Fault.dir = null;
+        Fault.remove = false;
+        Fault.cancel = false;
+    }
+    Fault.remove = true;
+    var missing = try collect(allocator, io, &.{root}, .{ .no_ignore = true, .exclude_file = target });
+    defer missing.deinit();
+    try std.testing.expectEqual(@as(usize, 1), missing.paths.items.len);
+    try std.testing.expect(testHasPath(&missing, root, "other"));
+    try std.testing.expectEqual(@as(usize, 1), missing.issues.items.len);
+    try std.testing.expectEqual(error.FileNotFound, missing.issues.items[0].err);
+    try testFile(tmp.dir, "candidate", "needle\n");
+    target = try identity.fromPath(tmp.dir, std.testing.io, "candidate");
+    Fault.cancel = true;
+    Fault.calls = 0;
+    var filtered = try collect(allocator, io, &.{root}, .{ .no_ignore = true, .exclude_file = target, .globs = &.{"!candidate"} });
+    defer filtered.deinit();
+    try std.testing.expectEqual(@as(usize, 1), filtered.paths.items.len);
+    try std.testing.expectEqual(@as(usize, 0), filtered.issues.items.len);
+    try std.testing.expectEqual(@as(usize, 0), Fault.calls);
+    try std.testing.expectError(error.Canceled, collect(allocator, io, &.{root}, .{ .no_ignore = true, .exclude_file = target }));
 }
 
 test "walker requires Git for VCS rules and respects source priority across scopes" {

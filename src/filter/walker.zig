@@ -5,6 +5,7 @@ const Ignore = ignore_mod.Ignore;
 const glob = @import("../glob.zig");
 const git = @import("git.zig");
 const types = @import("walk_types.zig");
+const file_identity = @import("file_identity.zig");
 
 pub fn collect(allocator: std.mem.Allocator, io: std.Io, roots: []const []const u8, options: types.Options) !types.FileList {
     var list: types.FileList = .{ .allocator = allocator };
@@ -271,7 +272,9 @@ const Walker = struct {
             try self.ancestors.append(allocator, canonical);
         }
         const git_root = try self.enterDirectory(dir, absolute, parent_git, true);
-        const Entry = struct { name: []u8, kind: std.Io.File.Kind };
+        const Entry = struct { name: []u8, kind: std.Io.File.Kind, inode_index: u32 };
+        var inodes: std.ArrayList(std.Io.File.INode) = .empty;
+        defer inodes.deinit(allocator);
         var entries: std.ArrayList(Entry) = .empty;
         defer {
             for (entries.items) |entry| allocator.free(entry.name);
@@ -284,9 +287,14 @@ const Walker = struct {
                 try self.list.addIssue(path, err);
                 break;
             }) orelse break;
+            const inode_index = if (self.options.exclude_file != null) blk: {
+                const index = std.math.cast(u32, inodes.items.len) orelse return error.OutOfMemory;
+                try inodes.append(allocator, entry.inode);
+                break :blk index;
+            } else 0;
             const name = try allocator.dupe(u8, entry.name);
             errdefer allocator.free(name);
-            try entries.append(allocator, .{ .name = name, .kind = entry.kind });
+            try entries.append(allocator, .{ .name = name, .kind = entry.kind, .inode_index = inode_index });
         }
         if (self.options.sort) std.mem.sort(Entry, entries.items, {}, struct {
             fn less(_: void, a: Entry, b: Entry) bool {
@@ -302,14 +310,20 @@ const Walker = struct {
             var absolute_retained = false;
             defer if (!absolute_retained) if (child_absolute) |value| allocator.free(value);
             var kind = entry.kind;
+            var inode: std.Io.File.INode = if (self.options.exclude_file != null) inodes.items[entry.inode_index] else 0;
             const is_symlink = kind == .sym_link;
             if (is_symlink and !self.options.follow) continue;
             if (is_symlink or kind == .unknown) {
                 const stat = dir.statFile(self.io, entry.name, .{ .follow_symlinks = self.options.follow }) catch |err| {
+                    if (err == error.Canceled or err == error.OutOfMemory) return err;
+                    // A failed follow still has a link entry that may already
+                    // be rejected by normal filters. rg omits its diagnostic.
+                    if (is_symlink and !try self.acceptsEntry(child_path, entry.name, absolute, false, git_root, &child_absolute)) continue;
                     try self.list.addIssue(child_path, err);
                     continue;
                 };
                 kind = stat.kind;
+                inode = stat.inode;
             }
             if (is_symlink and kind == .directory) {
                 const canonical = dir.realPathFileAlloc(self.io, entry.name, allocator) catch |err| {
@@ -330,25 +344,7 @@ const Walker = struct {
                 }
             }
             const is_dir = kind == .directory;
-            const decision = try overrideConfigured(self.options.globs, self.options.glob_case_insensitive, overridePath(child_path, self.cwd), is_dir);
-            if (decision == .exclude) continue;
-            if (decision != .include) {
-                if (!is_dir and hasPositive(self.options.globs)) continue;
-                const ignored = if (self.ignore.rules.items.len == 0) ignore_mod.Decision.none else blk: {
-                    child_absolute = try std.fs.path.join(allocator, &.{ absolute, entry.name });
-                    break :blk if (git_root == null and !self.options.require_git) self.ignore.matched(child_absolute.?, is_dir) else self.ignore.matchedWithGit(child_absolute.?, is_dir, git_root);
-                };
-                if (ignored == .ignore) continue;
-                var whitelisted = ignored == .whitelist;
-                if (!is_dir) {
-                    if (self.options.types) |matcher| {
-                        const type_match = matcher.matched(child_path);
-                        if (type_match == .ignore) continue;
-                        whitelisted = whitelisted or type_match == .whitelist;
-                    }
-                }
-                if (!whitelisted and !self.options.hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
-            }
+            if (!try self.acceptsEntry(child_path, entry.name, absolute, is_dir, git_root, &child_absolute)) continue;
             if (is_dir) {
                 if (self.options.max_depth) |max| {
                     if (depth + 1 >= max) continue;
@@ -368,6 +364,13 @@ const Walker = struct {
                 defer child.close(self.io);
                 try self.visit(child, child_path, child_absolute.?, depth + 1, git_root);
             } else if (kind == .file) {
+                if (self.options.exclude_file) |target| {
+                    const excluded = file_identity.matches(target, inode, dir, self.io, entry.name) catch |err| {
+                        try self.list.addIssue(child_path, err);
+                        continue;
+                    };
+                    if (excluded) continue;
+                }
                 if (self.delegate) |delegate| if (delegate.file) |accept| {
                     retained = true;
                     if (!try accept(delegate.context, child_path)) self.list.stopped = true;
@@ -381,6 +384,25 @@ const Walker = struct {
                 }
             }
         }
+    }
+
+    inline fn acceptsEntry(self: *Walker, path: []const u8, name: []const u8, absolute: []const u8, is_dir: bool, git_root: ?[]const u8, child_absolute: *?[]u8) !bool {
+        const decision = try overrideConfigured(self.options.globs, self.options.glob_case_insensitive, overridePath(path, self.cwd), is_dir);
+        if (decision == .exclude) return false;
+        if (decision == .include) return true;
+        if (!is_dir and hasPositive(self.options.globs)) return false;
+        const ignored = if (self.ignore.rules.items.len == 0) ignore_mod.Decision.none else blk: {
+            if (child_absolute.* == null) child_absolute.* = try std.fs.path.join(self.list.allocator, &.{ absolute, name });
+            break :blk if (git_root == null and !self.options.require_git) self.ignore.matched(child_absolute.*.?, is_dir) else self.ignore.matchedWithGit(child_absolute.*.?, is_dir, git_root);
+        };
+        if (ignored == .ignore) return false;
+        var whitelisted = ignored == .whitelist;
+        if (!is_dir) if (self.options.types) |matcher| {
+            const type_match = matcher.matched(path);
+            if (type_match == .ignore) return false;
+            whitelisted = whitelisted or type_match == .whitelist;
+        };
+        return whitelisted or self.options.hidden or name.len == 0 or name[0] != '.';
     }
 
     /// Both path buffers are consumed on every return path.
