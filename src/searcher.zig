@@ -9,12 +9,62 @@ pub const Options = types.Options;
 pub const ReaderOptions = types.ReaderOptions;
 pub const Event = types.Event;
 pub const GroupRange = types.GroupRange;
+pub const CancellationToken = types.CancellationToken;
 pub const Sink = types.Sink;
 pub const Stats = types.Stats;
 const State = @import("search/state.zig").State;
 pub const Workspace = @import("search/workspace.zig").Workspace;
 test {
     _ = @import("search/stream_tests.zig");
+    _ = @import("search/cancel_tests.zig");
+}
+
+test "candidate cursor counts line matches without consuming a future line" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{ "missing", "needle", "token" }, .{});
+    defer matcher.deinit();
+    const input = "needle token\nnone\nneedle\n";
+    const all = try Searcher.init(std.testing.allocator, .{ .count_matches = true }).searchSlice(&matcher, input, null);
+    try std.testing.expectEqual(@as(u64, 3), all.matches);
+    try std.testing.expectEqual(@as(u64, 2), all.matched_lines);
+    const limited = try Searcher.init(std.testing.allocator, .{ .count_matches = true, .max_count = 1 }).searchSlice(&matcher, input, null);
+    try std.testing.expectEqual(@as(u64, 2), limited.matches);
+    try std.testing.expectEqual(@as(u64, 13), limited.bytes_searched);
+}
+
+test "fused candidate statistics agree with line events across terminators and Unicode" {
+    const Ignore = struct {
+        fn emit(_: ?*anyopaque, _: Event) !bool {
+            return true;
+        }
+    };
+    const Case = struct {
+        patterns: []const []const u8,
+        input: []const u8,
+        matches: u64,
+        lines: u64,
+        terminator: u8 = '\n',
+        crlf: bool = false,
+        insensitive: bool = false,
+    };
+    for ([_]Case{
+        .{ .patterns = &.{"a"}, .input = "a aa\n\nnone\n aa a", .matches = 6, .lines = 2 },
+        .{ .patterns = &.{ "missing", "needle", "token" }, .input = "needle token\nnone\nneedle\n", .matches = 3, .lines = 2 },
+        .{ .patterns = &.{"猫|café"}, .input = "猫 café\nnothing\n猫", .matches = 3, .lines = 2 },
+        .{ .patterns = &.{ "élan", "σ", "k" }, .input = "ÉLAN Σ ς σ K K k\nnone\nélan", .matches = 8, .lines = 2, .insensitive = true },
+        .{ .patterns = &.{"a"}, .input = "aa\r\n\r\na\r\n", .matches = 3, .lines = 2, .crlf = true },
+        .{ .patterns = &.{"a"}, .input = "aa\x00\x00a", .matches = 3, .lines = 2, .terminator = 0 },
+        .{ .patterns = &.{"a"}, .input = "a\xffa|none|a", .matches = 3, .lines = 2, .terminator = '|' },
+        .{ .patterns = &.{ "missing", "absent" }, .input = "aa\nnone\n", .matches = 0, .lines = 0 },
+    }) |case| {
+        var matcher = try Matcher.init(std.testing.allocator, case.patterns, .{ .crlf = case.crlf, .terminator = case.terminator, .case_insensitive = case.insensitive });
+        defer matcher.deinit();
+        const searcher = Searcher.init(std.testing.allocator, .{ .count_matches = true, .crlf = case.crlf, .terminator = case.terminator });
+        const fused = try searcher.searchSlice(&matcher, case.input, null);
+        const events = try searcher.searchSlice(&matcher, case.input, .{ .context = null, .emit = Ignore.emit });
+        try std.testing.expectEqualDeep(events, fused);
+        try std.testing.expectEqual(case.matches, fused.matches);
+        try std.testing.expectEqual(case.lines, fused.matched_lines);
+    }
 }
 
 const Line = struct {
@@ -44,6 +94,7 @@ pub const Searcher = struct {
     }
 
     fn searchPathWithStorage(self: Searcher, io: std.Io, matcher: *Matcher, path: []const u8, input_options: @import("input.zig").Options, workspace: ?*Workspace, sink: ?Sink) !Stats {
+        if (self.canceled()) return .{ .stopped = true };
         const stdin = std.mem.eql(u8, path, "-");
         const file = if (stdin) std.Io.File.stdin() else try std.Io.Dir.cwd().openFile(io, path, .{});
         defer if (!stdin) file.close(io);
@@ -63,7 +114,12 @@ pub const Searcher = struct {
         }
         var buffer: [64 * 1024]u8 = undefined;
         var reader = file.readerStreaming(io, &buffer);
-        return self.searchReaderWithStorage(matcher, &reader.interface, .{ .buffer_size = input_options.buffer_size, .max_bytes = input_options.max_bytes, .max_line_bytes = input_options.max_line_bytes }, workspace, sink);
+        return self.searchReaderWithStorage(matcher, &reader.interface, .{ .buffer_size = input_options.buffer_size, .max_bytes = input_options.max_bytes, .max_line_bytes = input_options.max_line_bytes }, workspace, sink) catch |err| {
+            if (err == error.ReadFailed) {
+                if (reader.err) |cause| if (cause == error.Canceled) return error.Canceled;
+            }
+            return err;
+        };
     }
 
     /// Incremental decoding and line search. Memory grows with one long line
@@ -78,9 +134,13 @@ pub const Searcher = struct {
     }
 
     fn searchReaderWithStorage(self: Searcher, matcher: *Matcher, reader: *std.Io.Reader, reader_options: ReaderOptions, workspace: ?*Workspace, sink: ?Sink) !Stats {
+        if (self.canceled()) return .{ .stopped = true };
         if (self.options.max_count == 0) return .{};
         if (self.options.multiline and matcher.canMatchTerminator(self.options.terminator)) {
-            const bytes = try reader.allocRemaining(self.allocator, reader_options.max_bytes);
+            const bytes = @import("input.zig").readAllWithCancellation(self.allocator, reader, reader_options.max_bytes, self.options.cancellation) catch |err| {
+                if (err == error.Canceled and self.canceled()) return .{ .stopped = true };
+                return err;
+            };
             defer self.allocator.free(bytes);
             var decoded = try @import("encoding.zig").decodeWithOptions(self.allocator, bytes, .{ .encoding = self.options.encoding, .bom_sniffing = self.options.bom_sniffing });
             defer decoded.deinit(self.allocator);
@@ -104,6 +164,7 @@ pub const Searcher = struct {
     /// Search bytes already decoded by the caller. This does not apply
     /// encoding/BOM configuration again. Event offsets are UTF-8 byte offsets.
     pub fn searchDecodedSlice(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
+        if (self.canceled()) return .{ .stopped = true };
         if (self.options.max_count == 0 or input.len == 0) return .{};
         if (self.options.binary == .text) return self.searchSliceCore(matcher, input, sink);
         var detector = BinarySink{ .options = self.options, .sink = sink };
@@ -143,10 +204,14 @@ pub const Searcher = struct {
         var last_emitted: u64 = 0;
         var offset: usize = 0;
         var number: u64 = 1;
-        var multi = MultiCursor{ .matcher = matcher, .input = input, .terminator = self.options.terminator, .max_count = if (self.options.invert) null else self.options.max_count };
+        var multi = MultiCursor{ .matcher = matcher, .input = input, .terminator = self.options.terminator, .max_count = if (self.options.invert) null else self.options.max_count, .cancellation = self.options.cancellation };
         var group = try multi.next();
         var accepted_end: usize = 0;
         while (offset < input.len) : (number += 1) {
+            if (self.canceled()) {
+                stats.stopped = true;
+                return stats;
+            }
             var line = self.lineAt(input, offset, number);
             const content = input[line.start..line.content_end];
             const limit_reached = if (self.options.max_count) |limit| (if (self.options.invert) stats.match_groups else stats.matches) >= limit else false;
@@ -220,6 +285,10 @@ pub const Searcher = struct {
         return stats;
     }
 
+    fn canceled(self: *const Searcher) bool {
+        return if (self.options.cancellation) |token| token.isCanceled() else false;
+    }
+
     fn lineAt(self: Searcher, input: []const u8, start: usize, number: u64) Line {
         const term = std.mem.indexOfScalarPos(u8, input, start, self.options.terminator);
         const end = if (term) |i| i + 1 else input.len;
@@ -229,12 +298,16 @@ pub const Searcher = struct {
     }
 
     fn searchCandidates(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
+        if (sink == null and self.options.count_matches and self.options.max_count == null)
+            return self.countCandidates(matcher, input);
         var stats: Stats = .{};
         var from: usize = 0;
         var number: u64 = 1;
         var last_emitted: u64 = 0;
+        var literal_cursor = matcher.literalCursor(input);
         while (from < input.len) {
-            const span = try matcher.find(input, from) orelse break;
+            if (self.canceled()) return .{ .matched_lines = stats.matched_lines, .match_groups = stats.match_groups, .matches = stats.matches, .bytes_searched = from, .stopped = true };
+            const span = (if (literal_cursor) |*cursor| try cursor.next(from) else try matcher.find(input, from)) orelse break;
             // Empty matches at EOF after a terminator do not create a line.
             if (span.start == input.len) break;
             const start = if (std.mem.lastIndexOfScalar(u8, input[from..span.start], self.options.terminator)) |i| from + i + 1 else from;
@@ -246,7 +319,9 @@ pub const Searcher = struct {
             if (self.options.count_matches) {
                 var cursor = span.end;
                 while (cursor <= line.content_end) {
-                    const next = try matcher.find(input[0..line.content_end], cursor) orelse break;
+                    if (self.canceled()) return .{ .matched_lines = stats.matched_lines, .match_groups = stats.match_groups, .matches = stats.matches, .bytes_searched = cursor, .stopped = true };
+                    const next = (if (literal_cursor) |*cached| try cached.next(cursor) else try matcher.find(input[0..line.content_end], cursor)) orelse break;
+                    if (next.end > line.content_end) break;
                     stats.matches += 1;
                     cursor = nextOffset(input, next);
                 }
@@ -264,6 +339,31 @@ pub const Searcher = struct {
                     return stats;
                 }
             }
+        }
+        stats.bytes_searched = input.len;
+        return stats;
+    }
+
+    /// Whole-input candidates are nonempty and cannot consume a terminator.
+    /// A statistics-only scan needs one boundary check between occurrences,
+    /// rather than locating the complete line and searching its tail again.
+    fn countCandidates(self: Searcher, matcher: *Matcher, input: []const u8) !Stats {
+        var stats: Stats = .{};
+        var from: usize = 0;
+        var literal_cursor = matcher.literalCursor(input);
+        while (from < input.len) {
+            if (self.canceled()) {
+                stats.bytes_searched = from;
+                stats.stopped = true;
+                return stats;
+            }
+            const span = (if (literal_cursor) |*cursor| try cursor.next(from) else try matcher.find(input, from)) orelse break;
+            if (stats.matches == 0 or std.mem.indexOfScalar(u8, input[from..span.start], self.options.terminator) != null) {
+                stats.matched_lines += 1;
+                stats.match_groups += 1;
+            }
+            stats.matches += 1;
+            from = span.end;
         }
         stats.bytes_searched = input.len;
         return stats;
@@ -328,6 +428,7 @@ const MultiCursor = struct {
     previous: ?Span = null,
     max_count: ?u64 = null,
     raw_matches: u64 = 0,
+    cancellation: ?*const CancellationToken = null,
 
     fn take(self: *MultiCursor) !?Span {
         if (self.pending) |span| {
@@ -335,6 +436,9 @@ const MultiCursor = struct {
             return span;
         }
         while (self.from <= self.input.len) {
+            if (self.cancellation) |token| {
+                if (token.isCanceled()) return null;
+            }
             if (self.max_count) |limit| {
                 if (self.raw_matches >= limit) return null;
             }

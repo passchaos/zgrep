@@ -26,6 +26,13 @@ pub fn runWithWorkspace(allocator: std.mem.Allocator, options: types.Options, ma
     var decoded_read: u64 = 0;
     var eof = false;
     while (!eof and !state.done) {
+        if (options.cancellation) |token| {
+            if (token.isCanceled()) {
+                state.stats.stopped = true;
+                state.done = true;
+                break;
+            }
+        }
         const retained = std.math.add(usize, partial.items.len, state.bufferedContextBytes()) catch return error.OutOfMemory;
         while (retained >= buffer.len) {
             const capacity = std.math.mul(usize, buffer.len, 2) catch return error.OutOfMemory;

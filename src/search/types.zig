@@ -2,6 +2,22 @@
 const std = @import("std");
 const Span = @import("../matcher.zig").Span;
 
+/// Monotonic cooperative cancellation, shared by a bounded search batch.
+/// Keep it alive throughout every search; do not replace it while in use.
+pub const CancellationToken = struct {
+    flag: std.atomic.Value(bool) = .init(false),
+    parent: ?*const CancellationToken = null,
+    pub const init: CancellationToken = .{};
+
+    pub fn cancel(self: *CancellationToken) void {
+        self.flag.store(true, .release);
+    }
+
+    pub fn isCanceled(self: *const CancellationToken) bool {
+        return self.flag.load(.acquire) or if (self.parent) |parent| parent.isCanceled() else false;
+    }
+};
+
 pub const Options = struct {
     before_context: usize = 0,
     after_context: usize = 0,
@@ -16,6 +32,7 @@ pub const Options = struct {
     multiline: bool = false,
     encoding: ?@import("../encoding/labels.zig").Encoding = null,
     bom_sniffing: bool = true,
+    cancellation: ?*const CancellationToken = null,
 };
 
 pub const GroupRange = struct { start: u64, end: u64 };

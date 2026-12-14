@@ -50,11 +50,16 @@ pub const Options = struct {
     no_messages: bool = false,
     help: bool = false,
     version: bool = false,
+    threads: usize = 0,
+    sort_path: bool = false,
+    context_separator: ?[]const u8 = "--",
+    owned_context_separator: ?[]u8 = null,
 
     pub fn init(allocator: std.mem.Allocator) Options {
         return .{ .allocator = allocator };
     }
     pub fn deinit(self: *Options) void {
+        if (self.owned_context_separator) |bytes| self.allocator.free(bytes);
         self.patterns.deinit(self.allocator);
         self.pattern_files.deinit(self.allocator);
         self.paths.deinit(self.allocator);
@@ -105,6 +110,16 @@ pub const Options = struct {
                 }
                 if (std.mem.eql(u8, name, "replace")) {
                     self.replacement = try value(args, inline_value);
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "context-separator")) {
+                    try self.setContextSeparator(try value(args, inline_value));
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-context-separator")) {
+                    if (self.owned_context_separator) |bytes| self.allocator.free(bytes);
+                    self.owned_context_separator = null;
+                    self.context_separator = null;
                     continue;
                 }
                 if (std.mem.eql(u8, name, "line-number")) {
@@ -277,9 +292,10 @@ pub const Options = struct {
                 } else if (std.mem.eql(u8, name, "max-count")) self.search.max_count = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "max-depth")) self.walk.max_depth = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "color")) {
                     if (!std.mem.eql(u8, try value(args, inline_value), "never")) return error.UnsupportedOption;
                 } else if (std.mem.eql(u8, name, "threads")) {
-                    if (try number(try value(args, inline_value)) != 1) return error.UnsupportedOption;
+                    self.threads = try number(try value(args, inline_value));
                 } else if (std.mem.eql(u8, name, "sort")) {
-                    if (!std.mem.eql(u8, try value(args, inline_value), "path")) return error.UnsupportedOption;
+                    const order = try value(args, inline_value);
+                    if (std.mem.eql(u8, order, "path")) self.sort_path = true else if (std.mem.eql(u8, order, "none")) self.sort_path = false else return error.UnsupportedOption;
                 } else return error.UnsupportedOption;
             } else if (!positional and arg.len > 1 and arg[0] == '-') {
                 var i: usize = 1;
@@ -360,9 +376,7 @@ pub const Options = struct {
                                     self.search.before_context = n;
                                 },
                                 'm' => self.search.max_count = try number(v),
-                                'j' => if (try number(v) != 1) {
-                                    return error.UnsupportedOption;
-                                },
+                                'j' => self.threads = try number(v),
                                 else => unreachable,
                             }
                             break;
@@ -409,6 +423,47 @@ pub const Options = struct {
             self.search.after_context = 0;
         }
     }
+
+    fn setContextSeparator(self: *Options, source: []const u8) !void {
+        if (!std.unicode.utf8ValidateSlice(source)) return error.InvalidContextSeparatorUtf8;
+        const owned = try self.allocator.alloc(u8, source.len);
+        var from: usize = 0;
+        var end: usize = 0;
+        while (from < source.len) {
+            if (source[from] == '\\' and from + 1 < source.len) {
+                const escaped: ?u8 = switch (source[from + 1]) {
+                    '\\' => '\\',
+                    '0' => 0,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    else => null,
+                };
+                if (escaped) |byte| {
+                    owned[end] = byte;
+                    end += 1;
+                    from += 2;
+                    continue;
+                }
+                if (source[from + 1] == 'x' and from + 3 < source.len) {
+                    const high: ?u8 = std.fmt.charToDigit(source[from + 2], 16) catch null;
+                    const low: ?u8 = std.fmt.charToDigit(source[from + 3], 16) catch null;
+                    if (high != null and low != null) {
+                        owned[end] = high.? * 16 + low.?;
+                        end += 1;
+                        from += 4;
+                        continue;
+                    }
+                }
+            }
+            owned[end] = source[from];
+            end += 1;
+            from += 1;
+        }
+        if (self.owned_context_separator) |bytes| self.allocator.free(bytes);
+        self.owned_context_separator = owned;
+        self.context_separator = owned[0..end];
+    }
 };
 
 fn value(args: *std.process.Args.Iterator, inline_value: ?[]const u8) ![]const u8 {
@@ -416,4 +471,23 @@ fn value(args: *std.process.Args.Iterator, inline_value: ?[]const u8) ![]const u
 }
 fn number(s: []const u8) !usize {
     return std.fmt.parseInt(usize, s, 10) catch error.InvalidNumber;
+}
+
+test "context separators decode ripgrep byte escapes and preserve malformed references" {
+    var options = Options.init(std.testing.allocator);
+    defer options.deinit();
+    for ([_]struct { source: []const u8, expected: []const u8 }{
+        .{ .source = "@@CUT@@", .expected = "@@CUT@@" },
+        .{ .source = "", .expected = "" },
+        .{ .source = "\\tX\\n\\r\\0", .expected = "\tX\n\r\x00" },
+        .{ .source = "\\xFF", .expected = "\xff" },
+        .{ .source = "\\\\xFF", .expected = "\\xFF" },
+        .{ .source = "\\a\\x\\xA\\xzz", .expected = "\\a\\x\\xA\\xzz" },
+        .{ .source = "\\u0041", .expected = "\\u0041" },
+    }) |example| {
+        try options.setContextSeparator(example.source);
+        try std.testing.expectEqualStrings(example.expected, options.context_separator.?);
+    }
+    try std.testing.expectError(error.InvalidContextSeparatorUtf8, options.setContextSeparator("\xff"));
+    try std.testing.expectEqualStrings("\\u0041", options.context_separator.?);
 }

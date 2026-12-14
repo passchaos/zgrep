@@ -1,0 +1,5 @@
+Build Summary: 4/4 steps succeeded; 6/6 tests passed
+test-cli success
++- run test 6 pass (6 total) 4ms MaxRSS:4M
+   +- compile test ReleaseFast native success 22s MaxRSS:1G
+      +- options cached

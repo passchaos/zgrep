@@ -1,0 +1,175 @@
+{
+  "kind": "zgrep-source-snapshot",
+  "source_sha256": "de822b44beb6f85a93555b3ca8df303767de02c5f0b762af2d9bfda416a18e5c",
+  "base_revision": "9942401bab32f306fe8f4d7b7414b2e087fbc875",
+  "files": {
+    "build.zig": "43d486f842d290422d93e772c32906dc1b0807ad18248dda9e41a156221e7508",
+    "build.zig.zon": "84e973dbb62d1362e719987e52a6fc79415cb1fb090d8893b790fbaa2e613a4f",
+    "src/bench/search.zig": "ee37b06e68e78c400f0b5e342e3a7404c66ccd000021c11333e2683c82363cf0",
+    "src/cli/file_output.zig": "b3db90ef479014ae504bf6fd9b67fcfef5e2a91aadb190881704626336419b9c",
+    "src/cli/file_search.zig": "b33144299b02df9067cdd9e3856da5651cb0a060067ca327ec4ef4faabfae8cc",
+    "src/cli/main.zig": "b4cff15af185ffd5104e2cc606dc725a84d27b9addf5513b1316d38cdbf42c8d",
+    "src/cli/options.zig": "87c23f947e98d6e6226eb7b97aa2ffaa875346a839148ccc31f8f3ec9ccbe7b2",
+    "src/cli/parallel.zig": "145b4957465a637ec57e6e9d647d9f7bd0d01ff2e5cad17f91304048102945bd",
+    "src/cli/printer.zig": "e4c0750f7b3ea085afd640f841c924f9184c0c745e32b283aead43049476c1e4",
+    "src/encoding/labels.zig": "6800e727769af204aee30ae0b532bfec0e15c5f72868f4a1fb714819815f8bfe",
+    "src/encoding/reader.zig": "862c73e0da1290c2ccaafd30830814d7f129d4123480c69f846d7652cc4d93e3",
+    "src/encoding/transcoder.zig": "e3316a9f88374c1181bee2627614a8042ed0e08ec83f5bbd463d7ccc4892444d",
+    "src/encoding/types.zig": "532adc3dba9a14d17136c25a287e48c7b5afa08412f5f2c1feeabd0d52cc3d8f",
+    "src/encoding.zig": "90e9320597a4e35191715122728091aac0b3041f4b6b36a00dc2d17001442bee",
+    "src/filter/default_types.zig": "e5b276d48a22477ea5f1e05034030900a4bec74725f6a02f717f28cffe2bbd0a",
+    "src/filter/git.zig": "f1f4c028934a67e37eb338a16d0fce090adf7b7e77faae37477a86eb25f0ca18",
+    "src/filter/glob_braces.zig": "6254b5e449c53bac9dce334f2a87e45a973ea2c384951e5048d3c542dcf33ebb",
+    "src/filter/glob_classes.zig": "472c30c31b711076d719a0290b9371d6e979d7527c480c5a7c4c8e0fe6e52703",
+    "src/filter/walk_types.zig": "a58c1045f63d303169f87212eca136398f88b88945d77645f0bdab82bb1806ce",
+    "src/filter/walker.zig": "bd136619acda555d8505ecd4232cc45480d459c8c426cab6d46c4001dcb8ea9d",
+    "src/glob.zig": "da77d8b6eaa407f625308cb01dcfabab5302b61aa9953aa688a1292fe2bfb04b",
+    "src/ignore.zig": "d549babb682e03722512bbcc728ee2152d30df74fdd4c946baf52018599df23b",
+    "src/input.zig": "b5aa379a91c4674cda3aa1dd60b24bb4563250e584508e7c7f14adfdda9d7865",
+    "src/input_cancel_tests.zig": "5ed260d6fdb217965599b68b6885be04acf3da6b4f09258024d527201872c020",
+    "src/literal.zig": "270f5a9cc96fbc901c70fa1dfcb13e5779d17756dc419521e8f2599bac289bc1",
+    "src/matcher.zig": "9afc6ca197b9623f93096d3a5fa52fb24f8de54a35cd6b1c8b80f436c223367b",
+    "src/printer/counting.zig": "c8367966cfec9df18ec504795b1a924f9987239feeac8790d557c4c99524efa7",
+    "src/printer/json.zig": "eaf550d41fa43e9b7ce300025b3bb7264de3e5a2eb53133fa3b3086f7c697993",
+    "src/printer/json_data.zig": "14f11e1d65c55716cbbd12317bb4a3d8beea11a5465a9a71e34d816cdbc6b1fe",
+    "src/printer/json_stats.zig": "f526e200f81db1831736418b457d8340c046fd6e6f8055f8e4d932a67d1dcdea",
+    "src/printer/matches.zig": "b04ef42a1df9bfce5046a2f10d6dce8d5e87c7fc2303c260b5682765cf93bb24",
+    "src/printer/replacement.zig": "174f886d980bbb4a145df065c2431a4cb7f8f6b41a1fae7a9d1cf40270e4f2a2",
+    "src/printer/root.zig": "8612cc8e50734a68ccc789907acb3edb8eb91ddab6c45df2a8330b73c20e70b9",
+    "src/printer/standard.zig": "3d8625ce8333ac621f5f651d9f130c785e823471394f7f5dbf21914b2669490e",
+    "src/regex/captures.zig": "6c156e11a57d084a2f5cf7cb1c6318d2184ddb6853ddc4f66594e5653327b361",
+    "src/regex/names.zig": "a7e444675de5c659d2c7b0d019f694218136b3ffbf01301abcda8a1c9845c63d",
+    "src/regex/unicode_flags.zig": "8b79947e9ada05f1be4337d4655af95380faa1d56f035d5582cf60c940ea8dfc",
+    "src/root.zig": "84af0109d4f783c6ebaf3e49e3f49aefc811bf1df292fc423b97c693cd1fbcd7",
+    "src/search/cancel_tests.zig": "07b4174848a723779018524805a317cbb50cff09ba907beabe81da2a99a1809d",
+    "src/search/parallel.zig": "7493120b5181a66f18d953e43f79ab3ccaa7fe35e83aade690d076abd1ae5420",
+    "src/search/parallel_allocator.zig": "13437f1a22fcf5a4c0df6339e9805e7e82ace66c1287429538717996e8ebd98f",
+    "src/search/parallel_tests.zig": "a00652cd1d4af54c7143b0dad46ef82f25f73e9a7ef46f058a4ca32b67bec36c",
+    "src/search/state.zig": "4424cb436ee6ba989e9db3a956437c52b05287a1576f90bbdde4216d877d70c6",
+    "src/search/stream.zig": "a2fc5c0958d5869cf076b0ae282b97c220a06a7e3a3b7fdf4e5d96b4bac86b9f",
+    "src/search/stream_tests.zig": "e2bbf4bf25b4f5e59c43db1a6e5e298371aea33cd47fcc06fe190a4e51adeb56",
+    "src/search/types.zig": "3f26c2d84077a2721bb8b805d503a5e10acb6cc8a29e3f27b9506d5fa66ca6b4",
+    "src/search/workspace.zig": "7cb5aec78247a0036017c84c21e7ecd8bc2b1b695c9c1b243b41e1e558206303",
+    "src/searcher.zig": "ef0e22ebbe07f9289ab5b484bbd92dc008857c5657874b1be36f2f50a5662804",
+    "src/stream_decoder.zig": "284f6fa300377b27d8f1ec6232ef68603605c0cc4a0cbdf18c397ec860cf94d8",
+    "src/types.zig": "34ee6b1a6c7cac1aabe830aa31633ca0bd9f440f56bcde033e955decfb90873f",
+    "src/walk.zig": "4c1828b96a2c3113357719378b3dc060774617350489cbbbf9d78f80f3667458",
+    "tools/benchmark.py": "3d1b51e983a1d1a21474da9a443eb16eb6e038cb849268965507ed8ae6788048",
+    "tools/differential.py": "ab508a9b72a4116bee2034d7a2cac46c03839d48a1242c840beb20da0cb2892b",
+    "tools/encoding_benchmark.py": "979ae23522684fffa9b8dca1b90147b71fa6a3cdaad20272366dd1a3f861da6b",
+    "tools/encoding_fuzz.py": "125672fa8f8fec06921408c57e841299ed355273a5c35a65848d60b8efb140e5",
+    "tools/library_benchmark.py": "b5b6777b67d77879974adfa82ef01dca8c1b7167b7ff22361aeafea992077eda",
+    "tools/library_reference/main.rs": "66fda97b64cead69dd083a17f250f6ae5915a849a8148658a6b0e52aaa13c4d9",
+    "tools/parallel_benchmark.py": "eaeaff69a9fb4c11a05be22971f8b41a79e8d91e23489aa7ff36b6543b537d2e",
+    "tools/parallel_differential.py": "5924897cb2814f8567952b28ca56e8c57ac457ad892b8f01ed4e46f009fb7704",
+    "tools/stream_memory.py": "c21a9b11183a2388a47aa163d231b9c92021ab6d691e226e0ca29a49c11388bc"
+  },
+  "dependencies": {
+    "regexz": {
+      "revision": "5673dbf2b4b88e44f6ba5b05543e760d695fcc91",
+      "working_tree": ""
+    },
+    "icuz": {
+      "revision": "a47e38573cbc4e59eea13c6a4f5a63c5e119cc92",
+      "working_tree": ""
+    }
+  },
+  "binaries": {
+    "zgrep": {
+      "path": "/home/passchaos/project-z/zgrep/zig-out/bin/zgrep",
+      "sha256": "29a026f98278483465777044e3fd1af61c4f2cb031b6dd5d7b96e0d2c01feca3"
+    },
+    "zgrep_library": {
+      "path": "/home/passchaos/project-z/zgrep/zig-out/bin/zgrep-library-bench",
+      "sha256": "7a88eb1840f03be3ee24fceea9a209ec280c3a621b6d4a63634b4f35af6573ee"
+    },
+    "ripgrep": {
+      "path": "/home/passchaos/Work/ripgrep/target/release/rg",
+      "sha256": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d"
+    },
+    "ripgrep_library": {
+      "path": "/tmp/zgrep-library-reference/target/release/zgrep-library-reference",
+      "sha256": "dfca7abd097b81ff3a33b432aac7ae91c54315be5320ee0f5d49f19d7e1fa8e1"
+    }
+  },
+  "validation_reports": {
+    "library-benchmark.json": {
+      "sha256": "6861884b54c5cbee8019c1ed0a798197f08c4f6a1e2c744475fe864481b76007",
+      "verified": true,
+      "executables": {
+        "zgrep": "zgrep_library",
+        "rust": "ripgrep_library"
+      }
+    },
+    "parallel-benchmark.json": {
+      "sha256": "4ac62578592980b6db87c5ec476a5a70f5c89ebcbe2261a6f32e15c6073ccc1b",
+      "verified": true,
+      "executables": {
+        "zgrep": "zgrep",
+        "rg": "ripgrep"
+      }
+    },
+    "parallel-serial-differential.json": {
+      "sha256": "566ca6169c9ce3095988807843a8bbb7ba3da4038adccd7d958943e5ac838e25",
+      "verified": true,
+      "executables": {
+        "zgrep": "zgrep",
+        "rg": "ripgrep"
+      }
+    },
+    "parallel-differential.json": {
+      "sha256": "470fec4216fc997f69ce7810ab9b9cec7047a339735d6051482c744bccc16129",
+      "verified": true,
+      "executables": {
+        "zgrep": "zgrep",
+        "rg": "ripgrep"
+      }
+    },
+    "parallel-reference-selfcheck.json": {
+      "sha256": "791b4d2f9f6d0fe787e93ef15e3069770dcd2083d6435b7d6c2a58c9a88aed01",
+      "verified": true,
+      "executables": {
+        "zgrep": "ripgrep",
+        "rg": "ripgrep"
+      }
+    },
+    "parallel-stream-memory.json": {
+      "sha256": "8310cea4be6b75ea5f750f5210aba43991a17109265274c272d797da1bf53e56",
+      "verified": true,
+      "executables": {
+        "zgrep": "zgrep",
+        "rg": "ripgrep"
+      }
+    },
+    "parallel-encoding-fuzz.json": {
+      "sha256": "7eb7d0baa0abc645ba748ab8586d30cea8f95aeaf6da98227889953ae777868e",
+      "verified": true,
+      "executables": {
+        "zgrep": "zgrep",
+        "rg": "ripgrep"
+      }
+    },
+    "parallel-debug-tests.log": {
+      "sha256": "92d0a45f869b1d2e3c8c7b7508e429d0b970b06fbe9b6e1dc4f8f3b93fd7cb4c",
+      "verified": true
+    },
+    "parallel-release-tests.log": {
+      "sha256": "4f37117321ffdefa6556b2ad2bd3a4c2375779ff822512b39e6c7b5fd4375f81",
+      "verified": true
+    },
+    "parallel-release-cli.log": {
+      "sha256": "423e098c933a51ffffa931ec2e22417f2388c10388de3bc23a87b14d9fb4e58c",
+      "verified": true
+    },
+    "parallel-release-build.log": {
+      "sha256": "ceb332ba9d9c69da15d39dc190b302469a1c1c2abd488c3db3005e80354e5b99",
+      "verified": true
+    },
+    "library-build.log": {
+      "sha256": "19f52235132f7661634c3dc03dbe6a21ebeb1b21f96758e8c046bbb1ff0db526",
+      "verified": true
+    }
+  },
+  "source_unchanged_after_gates": true,
+  "build_logs_trimmed_trailing_blank_lines": true
+}

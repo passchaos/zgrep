@@ -36,8 +36,9 @@ if (try matcher.findCaptures("bar", 0)) |capture| {
 matcher 接受带句点或方括号的捕获名称，公开查询保留原名；替换模板仍使用 ASCII
 引用语法，所以 `${name.part}` 保留字面内容。局部 `(?-u:...)` 与 `--no-unicode`
 支持字节 atom、字符类、ASCII 折叠、边界及嵌套 Unicode 恢复。
+生成的byte atom已通过来源标记与天然Unicode范围区分，显式PUA literal与类不再发生marker冲突。
 当前字节模式与用户 lookaround、conditional、atomic 等特殊组混合，以及 byte
-Unicode properties、部分 PCRE 扩展和内部 marker 冲突会返回
+Unicode properties、部分 PCRE 扩展和不支持的内部指令形状会返回
 `UnsupportedRegexFeature`。这些组合仍属于完整正则对齐的后续工作。
 
 `Replacer.renderLine` 使用去掉终止符的单行上下文，再保留原始终止符。

@@ -1158,6 +1158,29 @@ def output_cases(root: Path) -> list[Case]:
     return cases
 
 
+def multiliteral_cases(seed: int, count: int) -> list[Case]:
+    rng = random.Random(seed + 1)
+    words = ["a", "ab", "needle", "x", "猫", "é", "ÉLAN", "σ", "ς", "K", "unused", ""]
+    choices = ["a", "ab", "needle", "x", "猫", "é", "élan", "σ", "k", ""]
+    cases = []
+    for index in range(count):
+        lines = [" ".join(rng.choices(words, k=rng.randint(0, 8))) for _ in range(rng.randint(0, 15))]
+        data = "\n".join(lines).encode() + (b"\n" if rng.choice([0, 1]) else b"")
+        if index % 7 == 0:
+            data = b"\xff" + data + b"\x80"
+        patterns = rng.choices(choices, k=rng.randint(2, 6))
+        args = ["-a", "-F"]
+        if rng.choice([0, 1]): args.append("-i")
+        if rng.randint(0, 3) == 0: args.append("-w")
+        if rng.randint(0, 7) == 0: args.append("-x")
+        if rng.randint(0, 4) == 0: args.append("-v")
+        args += rng.choice([["--count-matches"], ["-o", "-n", "-b", "--column"], ["-n"], ["-o", "-n", "-C", "1"]])
+        for pattern in patterns: args += ["-e", pattern]
+        args.append("-")
+        cases.append(Case(f"multi-random-{index:05d}", tuple(args), "multi-randomized", input=data))
+    return cases
+
+
 def randomized_cases(root: Path, seed: int, count: int) -> list[Case]:
     rng = random.Random(seed)
     words = ["alpha", "ALPHA", "Alpha", "beta", "needle", "NEEDLE", "omega",
@@ -1418,15 +1441,16 @@ def main() -> int:
     parser.add_argument("--zgrep", default="zig-out/bin/zgrep", help="zgrep executable")
     parser.add_argument("--rg", default="rg", help="ripgrep executable")
     parser.add_argument("--random-cases", type=int, default=200)
+    parser.add_argument("--multi-random-cases", type=int, default=200)
     parser.add_argument("--seed", type=int, default=20261214)
     parser.add_argument("--timeout", type=float, default=15.0, help="seconds per process")
     parser.add_argument("--output", help="also write the JSON report to this path")
     parser.add_argument("--case", action="append", default=[], help="run only case names containing this text; repeatable")
     args = parser.parse_args()
-    if args.random_cases < 0 or args.timeout <= 0:
+    if args.random_cases < 0 or args.multi_random_cases < 0 or args.timeout <= 0:
         parser.error("--random-cases must be nonnegative and --timeout must be positive")
     started = time.perf_counter()
-    report = {"schema_version": 1, "suite_version": 8, "kind": "zgrep-ripgrep-differential",
+    report = {"schema_version": 1, "suite_version": 9, "kind": "zgrep-ripgrep-differential",
               "started_at_utc": utc_now()}
     try:
         zgrep, rg = executable(args.zgrep), executable(args.rg)
@@ -1444,7 +1468,7 @@ def main() -> int:
                                   "stdout": version["stdout"].decode("utf-8", errors="backslashreplace"),
                                   "stderr": version["stderr"].decode("utf-8", errors="backslashreplace")}
             cases = (deterministic_cases(root) + stream_cases(root) + binary_cases(root) + filter_cases(root) + encoding_cases(root) + output_cases(root)
-                     + randomized_cases(root, args.seed, args.random_cases))
+                     + randomized_cases(root, args.seed, args.random_cases) + multiliteral_cases(args.seed, args.multi_random_cases))
             if args.case:
                 cases = [case for case in cases if any(text in case.name for text in args.case)]
                 if not cases:
@@ -1494,6 +1518,7 @@ def main() -> int:
                                   "encoding": sum(c.name.startswith("encoding-") for c in cases),
                                   "output": sum(c.name.startswith("output-") for c in cases),
                                   "randomized": sum(c.category == "randomized" for c in cases),
+                                  "multi_randomized": sum(c.category == "multi-randomized" for c in cases),
                                   "seconds": time.perf_counter() - started},
                       "failures": failures, "cases": results})
             status = 1 if failures else 0

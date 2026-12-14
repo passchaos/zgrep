@@ -1,0 +1,172 @@
+//! One file's search and output lifecycle, shared by serial and parallel CLI.
+const std = @import("std");
+const zgrep = @import("zgrep");
+const Options = @import("options.zig").Options;
+const Printer = zgrep.printer.Standard;
+
+pub const Resources = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    matcher: *zgrep.Matcher,
+    workspace: *zgrep.SearchWorkspace,
+    replacer: ?*zgrep.printer.Replacer = null,
+    cancellation: ?*const zgrep.CancellationToken = null,
+};
+
+pub const Config = struct {
+    options: *const Options,
+    input: zgrep.input.Options,
+    filename: bool,
+};
+
+pub const Result = struct {
+    search: zgrep.Stats,
+    statistics: zgrep.printer.Statistics = .{},
+    matched: bool,
+    emitted: bool,
+};
+
+pub fn run(resources: Resources, config: Config, path: []const u8, writer: *std.Io.Writer, inter_file_break: bool) !Result {
+    const options = config.options;
+    const matcher = resources.matcher;
+    var search_options = options.search;
+    search_options.cancellation = resources.cancellation orelse options.search.cancellation;
+    search_options.multiline = matcher.multilineWithMatcher(search_options.terminator);
+    if (options.binary_explicit == null and search_options.binary != .text) {
+        var explicit = std.mem.eql(u8, path, "-");
+        for (options.paths.items) |root| {
+            if (std.mem.eql(u8, root, path)) explicit = true;
+        }
+        search_options.binary = if (explicit) .convert else .quit;
+    }
+    const searcher = zgrep.Searcher.init(resources.allocator, search_options);
+    const started = std.Io.Clock.awake.now(resources.io);
+    const display_path = if (std.mem.eql(u8, path, "-")) "<stdin>" else path;
+    var counting = zgrep.printer.Counting.init(writer);
+    var printer = Printer{
+        .writer = if (options.statistics) &counting.writer else writer,
+        .options = .{
+            .search = search_options,
+            .line_number = options.line_number,
+            .byte_offset = options.byte_offset,
+            .column = options.column,
+            .only_matching = options.only_matching,
+            .null_filename = options.null_filename,
+            .statistics = options.statistics,
+            .context_separator = options.context_separator,
+        },
+        .path = display_path,
+        .filename = config.filename,
+        .matcher = matcher,
+        .replacer = resources.replacer,
+        .binary_policy = search_options.binary,
+        .inter_file_break = inter_file_break,
+    };
+    const use_json = options.mode == .json or (options.statistics and (options.mode != .lines or options.quiet));
+    var json = zgrep.printer.Json.init(resources.allocator, writer, display_path, .{
+        .matcher = matcher,
+        .line_number = options.json_line_number,
+        .invert = search_options.invert,
+        .terminator = search_options.terminator,
+        .crlf = search_options.crlf,
+        .multiline = search_options.multiline,
+        .replacement = if (resources.replacer) |value| &value.replacement else null,
+        .quiet = options.quiet or options.mode != .json,
+    });
+    defer json.deinit();
+    const sink: ?zgrep.Sink = if (use_json)
+        .{ .context = &json, .emit = if (options.mode == .json and !options.quiet) zgrep.printer.Json.emit else emitSummary }
+    else if (options.mode == .lines and !options.quiet)
+        .{ .context = &printer, .emit = Printer.emit }
+    else
+        null;
+    const stats = if (search_options.multiline) blk: {
+        var input = try zgrep.Input.loadWithCancellation(resources.allocator, resources.io, path, config.input, search_options.cancellation);
+        defer input.deinit(resources.allocator);
+        var decoded = try zgrep.encoding.decodeWithOptions(resources.allocator, input.bytes, .{ .encoding = search_options.encoding, .bom_sniffing = search_options.bom_sniffing });
+        defer decoded.deinit(resources.allocator);
+        printer.input = decoded.bytes;
+        json.options.full_input = decoded.bytes;
+        break :blk try searcher.searchDecodedSlice(matcher, decoded.bytes, sink);
+    } else try searcher.searchPathWithWorkspace(resources.io, matcher, path, config.input, resources.workspace, sink);
+    const elapsed = elapsedNs(started, resources.io);
+    const binary_quit = search_options.binary == .quit and stats.binary_offset != null;
+    const official_count = if (options.mode == .json and !options.quiet) json.selected_events else if (options.mode == .lines and !use_json and !options.quiet) printer.match_count else if (binary_quit) @as(u64, 0) else stats.match_groups;
+    const matched = if (options.search.max_count == 0) false else if (options.mode == .files_without) official_count == 0 else official_count > 0;
+    var statistics: zgrep.printer.Statistics = .{};
+    if (use_json) {
+        try json.finish(stats, elapsed);
+        statistics = json.stats;
+    } else if (options.mode == .lines and !options.quiet) {
+        try printer.finishBinary(stats.binary_offset);
+        if (options.statistics) statistics = .{
+            .elapsed_ns = elapsed,
+            .searches = 1,
+            .searches_with_match = if (printer.match_count > 0) 1 else 0,
+            .bytes_searched = stats.bytes_searched,
+            .bytes_printed = counting.count,
+            .matched_lines = printer.matched_lines,
+            .matches = printer.matches,
+        };
+    }
+    if (!options.quiet) switch (options.mode) {
+        .count, .count_matches => if (!binary_quit and stats.matched_lines > 0) {
+            if (config.filename) {
+                try writer.writeAll(display_path);
+                try writer.writeByte(if (options.null_filename) 0 else ':');
+            }
+            try writer.print("{d}", .{if (options.mode == .count and !options.only_matching and !search_options.multiline) stats.match_groups else stats.matches});
+            try printer.lineTerminator();
+        },
+        .files_with, .files_without => if (!binary_quit and matched) {
+            try writer.writeAll(display_path);
+            if (options.null_filename) try writer.writeByte(0) else try printer.lineTerminator();
+        },
+        else => {},
+    };
+    return .{ .search = stats, .statistics = statistics, .matched = matched, .emitted = printer.emitted or json.begin_printed };
+}
+
+pub fn initReplacer(allocator: std.mem.Allocator, options: *const Options) !?zgrep.printer.Replacer {
+    const template = options.replacement orelse return null;
+    var replacer = try zgrep.printer.Replacer.init(allocator, template);
+    replacer.terminator = options.search.terminator;
+    replacer.crlf = options.search.crlf;
+    return replacer;
+}
+
+pub fn elapsedNs(started: std.Io.Timestamp, io: std.Io) u64 {
+    return @intCast(@max(0, started.durationTo(std.Io.Clock.awake.now(io)).nanoseconds));
+}
+
+fn emitSummary(context: ?*anyopaque, event: zgrep.Event) !bool {
+    const json: *zgrep.printer.Json = @ptrCast(@alignCast(context.?));
+    const events = json.selected_events;
+    const matches = json.stats.matches;
+    const keep_going = try zgrep.printer.Json.emit(context, event);
+    if (json.selected_events > events and json.stats.matches == matches) json.stats.matches += 1;
+    return keep_going;
+}
+
+pub fn writeStatistics(writer: *std.Io.Writer, stats: zgrep.printer.Statistics, total_ns: u64) !void {
+    try writer.print("\n{d} matches\n{d} matched lines\n{d} files contained matches\n{d} files searched\n{d} bytes printed\n{d} bytes searched\n{d:.6} seconds spent searching\n{d:.6} seconds total\n", .{
+        stats.matches,
+        stats.matched_lines,
+        stats.searches_with_match,
+        stats.searches,
+        stats.bytes_printed,
+        stats.bytes_searched,
+        @as(f64, @floatFromInt(stats.elapsed_ns)) / 1_000_000_000,
+        @as(f64, @floatFromInt(total_ns)) / 1_000_000_000,
+    });
+}
+
+pub fn diagnostic(io: std.Io, path: []const u8, err: anyerror) !void {
+    return diagnosticLine(io, path, err, null);
+}
+
+pub fn diagnosticLine(io: std.Io, path: []const u8, err: anyerror, line: ?usize) !void {
+    var buffer: [4096]u8 = undefined;
+    const message = if (line) |number| std.fmt.bufPrint(&buffer, "zgrep: {s}:{d}: {s}\n", .{ path, number, @errorName(err) }) catch "zgrep: I/O error\n" else std.fmt.bufPrint(&buffer, "zgrep: {s}: {s}\n", .{ path, @errorName(err) }) catch "zgrep: I/O error\n";
+    try std.Io.File.stderr().writeStreamingAll(io, message);
+}

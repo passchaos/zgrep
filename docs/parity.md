@@ -13,10 +13,12 @@ and makes the script exit with `2`, even if the search outputs agreed.
 
 ## Targeted command surface
 
-The table describes behavior exercised by the differential suite. The saved
-[suite 8 report](evidence/printer-differential.json) passes all 1893 cases against
-ripgrep 16.0.0, retaining all 1634 earlier cases and adding 259 output cases.
-Initial reports remain separate from final evidence.
+The table describes behavior exercised by the differential suite. Suite 9
+retains all 1893 suite 8 cases and adds 200 seeded multi-pattern cases. The
+current [serial report](evidence/parallel-serial-differential.json),
+[parallel report](evidence/parallel-differential.json) and
+[validation record](evidence/parallel-validation.md) identify the tested build.
+Earlier reports remain separate from final evidence.
 
 | Area | Options and behavior |
 | --- | --- |
@@ -25,11 +27,11 @@ Initial reports remain separate from final evidence.
 | Output | Matching lines, `-n`, `-b`, `--column`, `-o`, `-c`, `--count-matches`, `-q`, `-l`, `--files-without-match` |
 | Replacement and structured output | `-r` / `--replace`, capture references, `--json`, `--stats`, mode ordering and complete JSON/statistics contracts |
 | File names | Multiple paths, `--no-filename` / `-I`, `--with-filename` / `-H`, `-0` NUL filename delimiters |
-| Context and limits | `-A N`, `-B N`, `-C N`, `-m N`; overlapping context is emitted once, disjoint groups use `--` |
+| Context and limits | `-A N`, `-B N`, `-C N`, `-m N`, `--context-separator`, `--no-context-separator`; overlapping context is emitted once |
 | Traversal | Directory recursion, `.gitignore` / `.ignore`, `-g GLOB`, `--hidden`, `--no-ignore`, `--files`, `-L` / `--follow`, explicit symlink paths |
 | Record handling | LF, CRLF, missing final newline, UTF-8 byte offsets, `-a`, `--crlf`, `--null-data`, `-U`, `--multiline-dotall` |
 | Encoding | UTF-8/UTF-16 BOM, `-E` / `--encoding`, `--no-encoding`, all 39 selectable WHATWG encodings and 222 labels, malformed bytes and decoder boundaries |
-| Deterministic controls | `--color=never`, `--no-heading`, `--threads=1`, `--sort=path`, `--no-mmap`, `--mmap` |
+| Thread and deterministic controls | `--color=never`, `--no-heading`, `-j1/2/4/0`, `RIPGREP_THREADS`, `--sort=path/none`, `--no-mmap`, `--mmap` |
 | Streaming | Explicit `-` and implicit stdin, mixed stdin/file paths, `--no-mmap` file reads and pipes |
 | Binary handling | Default explicit-file/stdin and traversal policies, `--binary`, `-a`, NUL detection before/after 64 KiB, summary modes, context, raw bytes and NUL patterns |
 | Ignore sources | `.rgignore`, `.ignore`, Git ignore/info-exclude/global rules, ancestors, nested repositories, gitfile/commondir worktrees, explicit `--ignore-file` |
@@ -305,6 +307,15 @@ hashes. Debug and ReleaseFast each passed 170/170 unit tests; see
 [printer validation](evidence/printer-validation.md) for results and limits.
 
 ## Differential validation
+
+Suite 9 retains the complete suite 8 corpus and adds 200 seeded multi-pattern
+stdin cases. They combine ordered fixed-string patterns, Unicode case folding,
+empty patterns, word/line boundaries, inversion, only-matching/context output
+and malformed UTF-8 neighbours. Unicode word constraints reject continuation
+positions and undecodable adjacent scalars; ordinary empty matching keeps byte
+positions. The default total is 2093 (1693 deterministic, 200 earlier random,
+200 multi-pattern random). `--multi-random-cases 0` reproduces the earlier 1893
+case surface; `--case multi-random` isolates the new corpus.
 
 Build `zgrep` first, then run:
 

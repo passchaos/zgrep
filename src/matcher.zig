@@ -3,6 +3,7 @@ const std = @import("std");
 const regexz = @import("regexz");
 const unicode = regexz.model.unicode;
 const Literal = @import("literal.zig").Literal;
+const LiteralSet = @import("literal.zig").LiteralSet;
 const capture_mod = @import("regex/captures.zig");
 const names_mod = @import("regex/names.zig");
 const unicode_flags = @import("regex/unicode_flags.zig");
@@ -41,6 +42,12 @@ const Regular = struct {
     metadata_instruction_limit: usize = std.math.maxInt(usize),
     /// A literal compiled for Unicode folding still has no line assertions.
     source_literal: ?[]u8 = null,
+
+    fn deinit(self: *Regular, allocator: std.mem.Allocator) void {
+        self.captures.deinit(allocator);
+        self.regex.deinit();
+        if (self.source_literal) |bytes| allocator.free(bytes);
+    }
 };
 const Entry = union(enum) {
     literal: Literal,
@@ -50,9 +57,7 @@ const Entry = union(enum) {
         switch (self.*) {
             .literal => |*value| value.deinit(),
             .regular => |*value| {
-                value.captures.deinit(allocator);
-                value.regex.deinit();
-                if (value.source_literal) |bytes| allocator.free(bytes);
+                value.deinit(allocator);
             },
         }
     }
@@ -65,6 +70,9 @@ pub const Matcher = struct {
     word_set: ?regexz.model.Set = null,
     explicit_capture_count: usize = 0,
     capture_names: []const capture_mod.Name = &.{},
+    literal_set: ?*LiteralSet = null,
+    scan_regular: ?*Regular = null,
+    scan_literal_set: ?*LiteralSet = null,
 
     /// Patterns are copied or compiled; their input storage may be released.
     /// No patterns means no matches. An empty pattern matches an empty span.
@@ -78,6 +86,18 @@ pub const Matcher = struct {
         var names: std.ArrayList(capture_mod.Name) = .empty;
         errdefer names.deinit(allocator);
         errdefer {
+            if (self.scan_literal_set) |set| {
+                set.deinit();
+                allocator.destroy(set);
+            }
+            if (self.scan_regular) |regular| {
+                regular.deinit(allocator);
+                allocator.destroy(regular);
+            }
+            if (self.literal_set) |set| {
+                set.deinit();
+                allocator.destroy(set);
+            }
             for (self.entries[0..initialized]) |*entry| entry.deinit(allocator);
             allocator.free(self.entries);
             if (self.word_set) |set| allocator.free(set.ranges);
@@ -124,11 +144,26 @@ pub const Matcher = struct {
                 },
             }
         }
+        self.literal_set = try self.makeLiteralSet(insensitive and !options.unicode);
+        self.scan_literal_set = try self.makeRegularLiteralSet();
+        self.scan_regular = try self.makeScanRegular(patterns, insensitive);
         self.capture_names = try names.toOwnedSlice(allocator);
         return self;
     }
 
     pub fn deinit(self: *Matcher) void {
+        if (self.scan_literal_set) |set| {
+            set.deinit();
+            self.allocator.destroy(set);
+        }
+        if (self.scan_regular) |regular| {
+            regular.deinit(self.allocator);
+            self.allocator.destroy(regular);
+        }
+        if (self.literal_set) |set| {
+            set.deinit();
+            self.allocator.destroy(set);
+        }
         self.allocator.free(self.capture_names);
         for (self.entries) |*entry| entry.deinit(self.allocator);
         self.allocator.free(self.entries);
@@ -140,6 +175,28 @@ pub const Matcher = struct {
     /// pattern order. Calls are independent, including empty matches.
     pub fn find(self: *Matcher, input: []const u8, from: usize) !?Span {
         if (from > input.len) return null;
+        if (self.literal_set) |set| {
+            // A single pattern needs no joint candidate scan. Retain its
+            // first/last-byte filter for both whole-input and short line calls.
+            if (self.entries.len == 1) return self.findEntry(&self.entries[0], input, from);
+            const found = set.find(input, from, LiteralContext{ .matcher = self, .input = input }, LiteralContext.accept) orelse return null;
+            return found.span;
+        }
+        if (self.scan_literal_set) |set| {
+            const found = set.find(input, from, LiteralContext{ .matcher = self, .input = input }, LiteralContext.accept) orelse return null;
+            return found.span;
+        }
+        if (self.scan_regular) |regular| {
+            var offset = from;
+            while (offset <= input.len) {
+                const match = try regular.regex.findFrom(self.allocator, input, offset, &regular.captures) orelse return null;
+                const span = Span{ .start = match.start, .end = match.end };
+                if (self.accepts(input, span, regular.allows_byte_matches)) return span;
+                if (span.start == input.len) return null;
+                offset = span.start + 1;
+            }
+            return null;
+        }
         // grep regex exposes empty spans at every byte offset, even inside a
         // valid UTF-8 scalar; consuming atoms retain their Unicode behavior.
         const start = from;
@@ -157,6 +214,10 @@ pub const Matcher = struct {
     /// The result's slots remain valid until the next search or deinit.
     pub fn findCaptures(self: *Matcher, input: []const u8, from: usize) !?CaptureMatch {
         if (from > input.len) return null;
+        if (self.literal_set) |set| {
+            const found = set.find(input, from, LiteralContext{ .matcher = self, .input = input }, LiteralContext.accept) orelse return null;
+            return .{ .span = found.span, .pattern_index = found.pattern_index, .input = input, .names = self.capture_names };
+        }
         var best: ?Span = null;
         var pattern_index: usize = 0;
         for (self.entries, 0..) |*entry, index| {
@@ -205,14 +266,23 @@ pub const Matcher = struct {
     pub fn canSearchWhole(self: *const Matcher, terminator: u8) bool {
         if (self.options.word or self.options.whole_line) return false;
         for (self.entries) |entry| {
-            const needle = switch (entry) {
-                .regular => |value| value.source_literal orelse return false,
-                .literal => |value| value.needle,
-            };
-            if (needle.len == 0 or std.mem.indexOfScalar(u8, needle, terminator) != null) return false;
-            if (self.options.crlf and terminator == '\n' and std.mem.indexOfScalar(u8, needle, '\r') != null) return false;
+            switch (entry) {
+                .literal => |value| if (!self.safeLiteral(value.needle, terminator)) return false,
+                .regular => |value| {
+                    if (value.source_literal orelse value.regex.program.literal orelse value.regex.program.caseless_literal) |literal| {
+                        if (!self.safeLiteral(literal, terminator)) return false;
+                    } else if (value.regex.program.literal_set orelse value.regex.program.caseless_literal_set) |literals| {
+                        for (literals) |literal| if (!self.safeLiteral(literal, terminator)) return false;
+                    } else return false;
+                },
+            }
         }
         return true;
+    }
+
+    fn safeLiteral(self: *const Matcher, literal: []const u8, terminator: u8) bool {
+        return literal.len != 0 and std.mem.indexOfScalar(u8, literal, terminator) == null and
+            !(self.options.crlf and terminator == '\n' and std.mem.indexOfScalar(u8, literal, '\r') != null);
     }
 
     /// Conservative consumption metadata for dispatching multiline search.
@@ -285,14 +355,140 @@ pub const Matcher = struct {
                 .literal => false,
                 .regular => |regular| regular.allows_byte_matches,
             };
-            const boundaries = span.start == span.end or byte_mode or !self.options.unicode or (isBoundary(input, span.start) and isBoundary(input, span.end));
-            const word_ok = !self.options.word or (!wordBefore(input, span.start, self.options.unicode) and !wordAt(input, span.end, self.options.unicode));
-            const line_ok = !self.options.whole_line or (lineStart(input, span.start, self.options) and lineEnd(input, span.end, self.options));
-            if (boundaries and word_ok and line_ok) return span;
+            if (self.accepts(input, span, byte_mode)) return span;
             if (span.start == input.len) return null;
             offset = span.start + 1;
         }
         return null;
+    }
+
+    fn accepts(self: *const Matcher, input: []const u8, span: Span, byte_mode: bool) bool {
+        const boundaries = span.start == span.end or byte_mode or !self.options.unicode or (isBoundary(input, span.start) and isBoundary(input, span.end));
+        // Unicode word assertions require decodable adjacent scalars. An
+        // invalid byte or a continuation position is not a non-word scalar.
+        if (self.options.word and self.options.unicode) {
+            if (span.start != 0 and runeBefore(input, span.start) == null) return false;
+            if (span.end != input.len and runeAt(input, span.end) == null) return false;
+        }
+        const word_ok = !self.options.word or (!wordBefore(input, span.start, self.options.unicode) and !wordAt(input, span.end, self.options.unicode));
+        const line_ok = !self.options.whole_line or (lineStart(input, span.start, self.options) and lineEnd(input, span.end, self.options));
+        return boundaries and word_ok and line_ok;
+    }
+
+    const LiteralContext = struct {
+        matcher: *const Matcher,
+        input: []const u8,
+        fn accept(context: LiteralContext, span: Span) bool {
+            return context.matcher.accepts(context.input, span, false);
+        }
+    };
+
+    fn makeLiteralSet(self: *Matcher, insensitive: bool) !?*LiteralSet {
+        if (self.entries.len < 2) return null;
+        for (self.entries) |entry| if (entry != .literal) return null;
+        const needles = try self.allocator.alloc([]const u8, self.entries.len);
+        errdefer self.allocator.free(needles);
+        for (self.entries, needles) |entry, *needle| needle.* = entry.literal.needle;
+        const set = try self.allocator.create(LiteralSet);
+        set.* = LiteralSet.initOwned(self.allocator, needles, insensitive);
+        return set;
+    }
+
+    /// A unified span-only scan avoids searching the same suffix once per
+    /// regular pattern. Captures still use each original pattern's storage.
+    fn makeScanRegular(self: *Matcher, patterns: []const []const u8, insensitive: bool) !?*Regular {
+        if (self.entries.len < 2 or self.literal_set != null) return null;
+        for (self.entries) |entry| switch (entry) {
+            .literal => {},
+            .regular => |value| if (value.regex.program.extended and value.source_literal == null) return null,
+        };
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(self.allocator);
+        for (patterns, 0..) |pattern, index| {
+            if (index != 0) try source.append(self.allocator, '|');
+            try source.appendSlice(self.allocator, "(?:");
+            if (self.options.fixed_strings) {
+                const escaped = try regexz.escape(self.allocator, pattern);
+                defer self.allocator.free(escaped);
+                try source.appendSlice(self.allocator, escaped);
+            } else try source.appendSlice(self.allocator, pattern);
+            try source.append(self.allocator, ')');
+        }
+        const fixed = self.options.fixed_strings;
+        self.options.fixed_strings = false;
+        defer self.options.fixed_strings = fixed;
+        var regular = self.compileRegular(source.items, insensitive) catch |err| switch (err) {
+            error.InvalidRegex, error.RegexLimitExceeded, error.UnsupportedRegexFeature => return null,
+            else => return err,
+        };
+        errdefer regular.deinit(self.allocator);
+        const result = try self.allocator.create(Regular);
+        result.* = regular;
+        return result;
+    }
+
+    fn makeRegularLiteralSet(self: *Matcher) !?*LiteralSet {
+        if (self.entries.len != 1 or self.entries[0] != .regular) return null;
+        const program = self.entries[0].regular.regex.program;
+        if (program.extended) return null;
+        const literals = program.literal_set orelse program.caseless_literal_set orelse return null;
+        var value = try LiteralSet.init(self.allocator, literals, program.literal_set == null);
+        errdefer value.deinit();
+        const result = try self.allocator.create(LiteralSet);
+        result.* = value;
+        return result;
+    }
+
+    /// Query-local positions for an immutable input. Independent find/capture
+    /// calls remain stateless; a cursor must not outlive or mutate its input.
+    pub const LiteralCursor = struct {
+        matcher: *Matcher,
+        input: []const u8,
+        positions: [16]?Span = @splat(null),
+        known: [16]bool = @splat(false),
+        previous_from: usize = 0,
+        regular_set: ?*LiteralSet = null,
+
+        pub fn next(self: *LiteralCursor, from: usize) !?Span {
+            if (from > self.input.len) return null;
+            if (from < self.previous_from) @memset(&self.known, false);
+            self.previous_from = from;
+            var best: ?Span = null;
+            const count = if (self.regular_set) |set| set.needles.len else self.matcher.entries.len;
+            for (0..count) |index| {
+                if (!self.known[index] or (self.positions[index] != null and self.positions[index].?.start < from)) {
+                    self.positions[index] = if (self.regular_set) |set| self.findLiteral(set.needles[index], from) else try self.matcher.findEntry(&self.matcher.entries[index], self.input, from);
+                    self.known[index] = true;
+                }
+                const span = self.positions[index] orelse continue;
+                if (best == null or span.start < best.?.start) best = span;
+                if (span.start == from) break;
+            }
+            return best;
+        }
+
+        fn findLiteral(self: *const LiteralCursor, needle: []const u8, from: usize) ?Span {
+            if (needle.len == 0) return .{ .start = from, .end = from };
+            var cursor = from;
+            while (std.mem.indexOfScalarPos(u8, self.input, cursor, needle[0])) |at| {
+                if (needle.len <= self.input.len - at and std.mem.eql(u8, needle, self.input[at..][0..needle.len])) {
+                    const span = Span{ .start = at, .end = at + needle.len };
+                    if (self.matcher.accepts(self.input, span, false)) return span;
+                }
+                cursor = at + 1;
+            }
+            return null;
+        }
+    };
+
+    pub fn literalCursor(self: *Matcher, input: []const u8) ?LiteralCursor {
+        if (self.scan_literal_set) |set| {
+            if (!set.ascii_insensitive and set.needles.len <= 16) return .{ .matcher = self, .input = input, .regular_set = set };
+        }
+        // One literal cannot repeatedly rescan a missing competitor. Its
+        // line-local count calls should stop at the current line boundary.
+        if (self.literal_set == null or self.entries.len == 1 or self.entries.len > 16) return null;
+        return .{ .matcher = self, .input = input };
     }
 
     fn compileRegular(self: *Matcher, pattern: []const u8, insensitive: bool) !Regular {
@@ -348,6 +544,112 @@ pub const Matcher = struct {
 
 fn plainLiteral(pattern: []const u8) bool {
     return std.mem.indexOfAny(u8, pattern, "\\.+*?()|[]{}^$") == null;
+}
+
+test "literal set matcher preserves boundary ties global winner and mutable input reuse" {
+    var words = try Matcher.init(std.testing.allocator, &.{ "a", "ab", "missing" }, .{ .word = true });
+    defer words.deinit();
+    const match = (try words.findCaptures("ab a", 0)).?;
+    try std.testing.expectEqual(@as(usize, 1), match.pattern_index);
+    try std.testing.expectEqualStrings("ab", match.group(0).?);
+    try std.testing.expectEqual(Span{ .start = 3, .end = 4 }, (try words.find("ab a", 3)).?);
+    var empty = try Matcher.init(std.testing.allocator, &.{ "missing", "", "a" }, .{});
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 1), (try empty.findCaptures("a", 0)).?.pattern_index);
+    var mutable: [2]u8 = .{ 'a', 'b' };
+    var literals = try Matcher.init(std.testing.allocator, &.{ "missing", "ab", "cd" }, .{});
+    defer literals.deinit();
+    try std.testing.expectEqual(@as(usize, 1), (try literals.findCaptures(&mutable, 0)).?.pattern_index);
+    mutable = .{ 'c', 'd' };
+    try std.testing.expectEqual(@as(usize, 2), (try literals.findCaptures(&mutable, 0)).?.pattern_index);
+}
+
+fn literalSetAllocationScenario(allocator: std.mem.Allocator) !void {
+    var matcher = try Matcher.init(allocator, &.{ "missing", "ab", "a" }, .{ .word = true });
+    defer matcher.deinit();
+    try std.testing.expectEqual(@as(usize, 1), (try matcher.findCaptures("ab", 0)).?.pattern_index);
+}
+
+test "literal set matcher frees descriptors and entries on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, literalSetAllocationScenario, .{});
+}
+
+test "unified Unicode literal scanning preserves original capture winners and scoped flags" {
+    var folded = try Matcher.init(std.testing.allocator, &.{ "élan", "σ", "k" }, .{ .fixed_strings = true, .case_insensitive = true });
+    defer folded.deinit();
+    const input = "ÉLAN Σ K";
+    try std.testing.expectEqual(Span{ .start = 0, .end = 5 }, (try folded.find(input, 0)).?);
+    try std.testing.expectEqual(Span{ .start = 6, .end = 8 }, (try folded.find(input, 5)).?);
+    try std.testing.expectEqual(Span{ .start = 9, .end = 12 }, (try folded.find(input, 8)).?);
+    const captured = (try folded.findCaptures(input, 8)).?;
+    try std.testing.expectEqual(@as(usize, 2), captured.pattern_index);
+    try std.testing.expectEqualStrings("K", captured.group(0).?);
+    var scoped = try Matcher.init(std.testing.allocator, &.{ "(?i)a", "B" }, .{});
+    defer scoped.deinit();
+    try std.testing.expectEqual(Span{ .start = 0, .end = 1 }, (try scoped.find("A", 0)).?);
+    try std.testing.expect((try scoped.find("b", 0)) == null);
+}
+
+test "whole-input metadata accepts literal alternations and keeps assertions and empty branches local" {
+    var alternation = try Matcher.init(std.testing.allocator, &.{"猫|café"}, .{});
+    defer alternation.deinit();
+    try std.testing.expect(alternation.canSearchWhole('\n'));
+    var captured = try Matcher.init(std.testing.allocator, &.{"(alpha)"}, .{});
+    defer captured.deinit();
+    try std.testing.expect(captured.canSearchWhole('\n'));
+    for ([_][]const u8{ "^alpha|beta", "alpha|", "a$", "(?m:^a)" }) |pattern| {
+        var anchored = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer anchored.deinit();
+        try std.testing.expect(!anchored.canSearchWhole('\n'));
+    }
+}
+
+test "Unicode whole words reject malformed neighbours and interior empty positions" {
+    var word = try Matcher.init(std.testing.allocator, &.{"a"}, .{ .word = true });
+    defer word.deinit();
+    for ([_][]const u8{ "a\xff", "\xffa", "a\x80", "\x80a" }) |input| try std.testing.expect((try word.find(input, 0)) == null);
+    var empty = try Matcher.init(std.testing.allocator, &.{ "missing", "" }, .{ .word = true });
+    defer empty.deinit();
+    try std.testing.expect((try empty.find("猫", 0)) == null);
+    try std.testing.expectEqual(Span{ .start = 4, .end = 4 }, (try empty.find("猫  猫", 0)).?);
+    var bytes = try Matcher.init(std.testing.allocator, &.{ "missing", "a" }, .{ .word = true, .unicode = false });
+    defer bytes.deinit();
+    try std.testing.expectEqual(Span{ .start = 0, .end = 1 }, (try bytes.find("a\xff", 0)).?);
+}
+
+fn regexLiteralSetAllocationScenario(allocator: std.mem.Allocator) !void {
+    var matcher = try Matcher.init(allocator, &.{"(?P<x>alpha)|(?P<y>beta)"}, .{});
+    defer matcher.deinit();
+    try std.testing.expectEqual(Span{ .start = 0, .end = 4 }, (try matcher.find("beta", 0)).?);
+    const capture = (try matcher.findCaptures("beta", 0)).?;
+    try std.testing.expect(capture.group(1) == null);
+    try std.testing.expectEqualStrings("beta", capture.namedGroup("y").?);
+}
+
+test "compiled literal alternation scans preserve captures and clean up every allocation" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, regexLiteralSetAllocationScenario, .{});
+    var matcher = try Matcher.init(std.testing.allocator, &.{"(a)|(bb)"}, .{});
+    defer matcher.deinit();
+    try std.testing.expectEqual(Span{ .start = 2, .end = 4 }, (try matcher.find("a bb", 1)).?);
+    const capture = (try matcher.findCaptures("a bb", 1)).?;
+    try std.testing.expect(capture.group(1) == null);
+    try std.testing.expectEqualStrings("bb", capture.group(2).?);
+}
+
+test "literal cursors retain future positions within one input and reset on rewind" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{ "missing", "needle", "token" }, .{});
+    defer matcher.deinit();
+    const input = "token\nneedle token\n";
+    var cursor = matcher.literalCursor(input).?;
+    for ([_]usize{ 0, 5, 6, 12, 13, 18, 19, 0, 6 }) |from|
+        try std.testing.expectEqual(try matcher.find(input, from), try cursor.next(from));
+    var regular = try Matcher.init(std.testing.allocator, &.{"猫|café"}, .{});
+    defer regular.deinit();
+    const unicode_input = "猫 café\nnone\n猫\n";
+    var unicode_cursor = regular.literalCursor(unicode_input).?;
+    for (0..unicode_input.len + 2) |from|
+        try std.testing.expectEqual(try regular.find(unicode_input, from), try unicode_cursor.next(from));
+    try std.testing.expectEqual(try regular.find(unicode_input, 0), try unicode_cursor.next(0));
 }
 
 fn lowerPattern(allocator: std.mem.Allocator, pattern: []const u8, options: Options) ![]u8 {
@@ -1094,7 +1396,7 @@ test "byte lowering metadata ignores artificial scan prefix and reports limits" 
     try std.testing.expectError(error.UnsupportedRegexFeature, Matcher.init(std.testing.allocator, &.{"(?-u:\\pL)"}, .{}));
     try std.testing.expectError(error.UnsupportedRegexFeature, Matcher.init(std.testing.allocator, &.{"(?-u:(?=a)a)"}, .{}));
     try std.testing.expectError(error.UnsupportedRegexFeature, Matcher.init(std.testing.allocator, &.{"(?<=(?-u:a))b"}, .{}));
-    try std.testing.expectError(error.UnsupportedRegexFeature, Matcher.init(std.testing.allocator, &.{"(?-u:a)\\x{F0000}"}, .{}));
+    try expectSpan(&.{"(?-u:a)\\x{F0000}"}, .{}, "a\u{f0000}", 0, .{ .start = 0, .end = 5 });
     try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?-u:[é])"}, .{}));
     try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?-u:[\\x{FF}])"}, .{}));
     try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?u-:a)"}, .{}));
@@ -1110,4 +1412,106 @@ fn byteFlagsAllocationScenario(allocator: std.mem.Allocator) !void {
 
 test "byte scopes and rich names release all initialization and VM allocations" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, byteFlagsAllocationScenario, .{});
+}
+
+const markerRangeClass = "[\\p{Co}&&[^\\x{0}-\\x{EFFFF}\\x{F0100}-\\x{10FFFF}]]";
+
+test "mixed byte Unicode dot positive and negative classes retain their own consumption" {
+    try expectSpan(&.{"(?-u:\\xFF)(?u:.)"}, .{}, "\xffé", 0, .{ .start = 0, .end = 3 });
+    try expectSpan(&.{"(?-u:\\xFF)(?u:[\\s\\S])"}, .{}, "\xff猫", 0, .{ .start = 0, .end = 4 });
+    try expectSpan(&.{"(?-u:\\xFF)(?u:[^a])"}, .{}, "\xffb", 0, .{ .start = 0, .end = 2 });
+    try expectSpan(&.{"(?-u:\\xFF)(?u:.)"}, .{}, "\xff\xfe", 0, null);
+    try expectSpan(&.{"(?-u:\\xA9)(?u:.)"}, .{}, "éa", 0, .{ .start = 1, .end = 3 });
+    try expectSpan(&.{"(?-u:\\xFF)(?u:.)"}, .{}, "é\xffa", 0, .{ .start = 2, .end = 4 });
+    try expectSpan(&.{"(?-u:\\xFF)|(?u:.)"}, .{}, "\xff", 0, .{ .start = 0, .end = 1 });
+    try expectSpan(&.{"(?-u:\\xC3)|(?u:.)"}, .{}, "é", 0, .{ .start = 0, .end = 1 });
+    try expectSpan(&.{"(?u:.)|(?-u:\\xC3)"}, .{}, "é", 0, .{ .start = 0, .end = 2 });
+}
+
+test "natural Unicode marker-only classes repetitions and alternation stay Unicode" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"(?-u:(\\xFF))(?u:(" ++ markerRangeClass ++ "+))"}, .{ .multiline = true });
+    defer matcher.deinit();
+    const matched = (try matcher.findCaptures("\xff\u{f0001}\u{f0002}", 0)).?;
+    try std.testing.expectEqualDeep(Span{ .start = 0, .end = 9 }, matched.span);
+    try std.testing.expectEqualStrings("\xff", matched.group(1).?);
+    try std.testing.expectEqualStrings("\u{f0001}\u{f0002}", matched.group(2).?);
+    try std.testing.expectEqual(@as(usize, 2), matcher.captureCount());
+    try std.testing.expect(!matcher.canMatchTerminator('\n'));
+
+    var repeated = try Matcher.init(std.testing.allocator, &.{"(?-u:\\xFF)(?u:(" ++ markerRangeClass ++ "*))"}, .{});
+    defer repeated.deinit();
+    const empty = (try repeated.findCaptures("\xff", 0)).?;
+    try std.testing.expectEqualStrings("", empty.group(1).?);
+    try expectSpan(&.{"(?-u:\\xFF)(?u:" ++ markerRangeClass ++ "{2})"}, .{}, "\xff\u{f0001}\u{f0002}", 0, .{ .start = 0, .end = 9 });
+
+    var alternation = try Matcher.init(std.testing.allocator, &.{"(?-u:(\\xFF))|(?u:(" ++ markerRangeClass ++ "))"}, .{});
+    defer alternation.deinit();
+    const first = (try alternation.findCaptures("\xff\u{f0001}", 0)).?;
+    try std.testing.expectEqualStrings("\xff", first.group(1).?);
+    try std.testing.expect(first.group(2) == null);
+    const second = (try alternation.findCaptures("\xff\u{f0001}", 1)).?;
+    try std.testing.expect(second.group(1) == null);
+    try std.testing.expectEqualStrings("\u{f0001}", second.group(2).?);
+}
+
+test "explicit private-use literals and classes do not collide with generated byte markers" {
+    const Case = struct { pattern: []const u8, input: []const u8, end: usize };
+    for ([_]Case{
+        .{ .pattern = "(?-u:\\xFF)\\x{F0001}", .input = "\xff\u{f0001}", .end = 5 },
+        .{ .pattern = "(?-u:\\xFF)(?u:\\x{F00FF})", .input = "\xff\u{f00ff}", .end = 5 },
+        .{ .pattern = "(?u:\\x{F00FF})(?-u:\\xFF)", .input = "\u{f00ff}\xff", .end = 5 },
+        .{ .pattern = "(?-u:\\xFF)(?u:[\\x{F0001}])", .input = "\xff\u{f0001}", .end = 5 },
+        .{ .pattern = "(?-u:\\xFF)(?u:[\\x{F0000}-\\x{F00FF}])", .input = "\xff\u{f0001}", .end = 5 },
+        .{ .pattern = "(?-u:\\xFF)(?u:[^\\x{F0001}])", .input = "\xff\u{f0002}", .end = 5 },
+        .{ .pattern = "(?-u:\u{f00ff})", .input = "\u{f00ff}", .end = 4 },
+        .{ .pattern = "(?-u:\\x{F00FF})", .input = "\u{f00ff}", .end = 4 },
+    }) |case| try expectSpan(&.{case.pattern}, .{}, case.input, 0, .{ .start = 0, .end = case.end });
+    try expectSpan(&.{"(?-u:\\xFF)(?u:[^\\x{F0001}])"}, .{}, "\xff\u{f0001}", 0, null);
+}
+
+test "tagged byte quantifiers preserve multi-pattern captures and byte bans" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{ "(?-u:(?P<byte>\\xFF{1,3}))(?u:(?P<unicode>.))", "(?u:(?P<natural>\\x{F00FF}))" }, .{});
+    defer matcher.deinit();
+    try std.testing.expectEqual(@as(usize, 3), matcher.captureCount());
+    const data = "\u{f00ff}\xff\xffa";
+    const natural = (try matcher.findCaptures(data, 0)).?;
+    try std.testing.expectEqual(@as(usize, 1), natural.pattern_index);
+    try std.testing.expectEqualStrings("\u{f00ff}", natural.namedGroup("natural").?);
+    try std.testing.expect(natural.group(1) == null and natural.group(2) == null);
+    const bytes = (try matcher.findCaptures(data, 4)).?;
+    try std.testing.expectEqual(@as(usize, 0), bytes.pattern_index);
+    try std.testing.expectEqualStrings("\xff\xff", bytes.namedGroup("byte").?);
+    try std.testing.expectEqualStrings("a", bytes.namedGroup("unicode").?);
+    try std.testing.expect(bytes.group(3) == null);
+
+    var mixed_class = try Matcher.init(std.testing.allocator, &.{"(?-u:[\\x00\\xFF])(?u:.)"}, .{ .banned_byte = 0 });
+    defer mixed_class.deinit();
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 0, .end = 2 }), try mixed_class.find("\xffa", 0));
+    try std.testing.expectError(error.BannedByteInPattern, Matcher.init(std.testing.allocator, &.{"(?-u:\\x00)(?u:.)"}, .{ .banned_byte = 0 }));
+    try std.testing.expectError(error.LineTerminatorInPattern, Matcher.init(std.testing.allocator, &.{"(?-u:\\x0A)(?u:.)"}, .{}));
+}
+
+test "mixed Unicode scalar captures and empty matches retain standard UTF8 offsets" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"(?-u:)(?u:(.*))"}, .{});
+    defer matcher.deinit();
+    const scalar_match = (try matcher.findCaptures("é猫", 0)).?;
+    try std.testing.expectEqualDeep(Span{ .start = 0, .end = 5 }, scalar_match.span);
+    try std.testing.expectEqualStrings("é猫", scalar_match.group(1).?);
+    const empty = (try matcher.findCaptures("", 0)).?;
+    try std.testing.expectEqualStrings("", empty.group(0).?);
+    try std.testing.expectEqualStrings("", empty.group(1).?);
+    try expectSpan(&.{"(?-u:\\xFF)?(?u:(a*))"}, .{}, "é", 1, .{ .start = 1, .end = 1 });
+}
+
+fn mixedUnicodeAllocationScenario(allocator: std.mem.Allocator) !void {
+    var matcher = try Matcher.init(allocator, &.{ "(?-u:(?P<byte.part>[\\x00\\xFF]+))(?u:(?P<natural>" ++ markerRangeClass ++ "*))", "(?u:(?P<literal>\\x{F00FF}))" }, .{ .banned_byte = 0 });
+    defer matcher.deinit();
+    const matched = (try matcher.findCaptures("\xff\u{f0001}", 0)).?;
+    try std.testing.expectEqualStrings("\xff", matched.namedGroup("byte.part").?);
+    try std.testing.expectEqualStrings("\u{f0001}", matched.namedGroup("natural").?);
+    try std.testing.expect(matched.namedGroup("literal") == null);
+}
+
+test "mixed marker Unicode initialization and search clean up every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, mixedUnicodeAllocationScenario, .{});
 }

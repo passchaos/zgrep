@@ -46,6 +46,8 @@ pub fn main(init: std.process.Init) !void {
 
 批量搜索文件时可创建 `SearchWorkspace`，并调用 `searchPathWithWorkspace` / `searchReaderWithWorkspace`，在文件之间保留输入缓冲。工作区不保留匹配、上下文或编码状态；每个并发工作线程使用自己的工作区，结束后调用 `deinit` 释放。
 
+`parallel.searchPaths` 提供有界并行文件搜索，每个工作者复用 matcher 和工作区，支持取消、路径级错误与按输入下标保留结果。CLI 支持 `-j` 与 `--sort=path/none`，按文件块输出，并将大文件输出转为持锁流式写入以限制缓存。接口与资源生命周期见 [并行搜索](docs/parallel.md)。
+
 `Matcher.findCaptures` 提供全局多模式编号和命名捕获，返回的视图须在下一次 matcher 搜索前消费。`printer.Standard` 和 `printer.Json` 可直接作为搜索 sink，复用替换缓冲并收集实际输出统计。JSON 保留原始行与偏移，替换只增加每个 submatch 的 replacement 字段；任意字节按字段选择 UTF-8 text 或 base64。接口、生命周期和示例见 [公共输出接口](docs/printer.md)。
 
 `walk.Options` 接受文件类型 matcher、显式 ignore 文件、Git/父目录开关和环境映射。CLI 提供进程环境；库调用者可通过 `environment` 指定 HOME/XDG/Git 配置来源。规则文件可保留有效行并报告错误行，配置警告与目录访问错误分别记录。排序按目录分量进行深度遍历，多个显式根保留参数顺序。
@@ -67,6 +69,6 @@ pub fn main(init: std.process.Init) !void {
 | `cli/` | 参数、输出接线与错误报告 |
 | `tools/` | 与 ripgrep 的差分和交替顺序性能基准 |
 
-当前 Debug/ReleaseFast 单测170/170、对rg16完整差分1893/1893通过，其中259项为新增输出检查。固定CPU 4、七次交替测量中，默认五场景的中位数领先1.099–1.620×。此前编码阶段的900项非法字节和265项内存门禁保留为其版本证据；显式UTF8/UTF16LE/GB18030的性能负结果尚待优化和重测，完整性能目标继续推进。
+当前 Debug/ReleaseFast 各通过 228 项库单测，CLI 通过 6 项单测；对 rg 16 的串行差分 2093/2093、并行差分 1056/1056、非法字节与编码检查 900/900、流式内存门禁 15/15 全部通过。固定 CPU 4 的九场景纯搜索库基准中，中位数领先 ripgrep 库 1.25–2.66 倍；固定 CPU 4–7、七次轮换测量的二十项 CLI 基准中，中位数领先 1.06–1.95 倍。报告保留相同工作量的计数校验、原始样本、源码及二进制指纹和先前负结果，见 [本轮验收记录](docs/evidence/parallel-validation.md)。这些结果限定于所列暖缓存生成语料；动态并行文件发现、真实语料、冷缓存和其他平台仍需完成，整体目标继续推进。
 
 当前结论见 [输出与捕获验证](docs/evidence/printer-validation.md)；[编码与工作区验证](docs/evidence/encoding-validation.md)、[过滤阶段](docs/evidence/filters-validation.md)、[流式阶段](docs/evidence/stream-validation.md) 和 [初版基线](docs/evidence/validation.md) 保留其各自版本和语料证据。功能矩阵和测试范围见 [docs/parity.md](docs/parity.md)，完整目标及剩余工作见 [docs/roadmap.md](docs/roadmap.md)。当前不承诺完整的 ripgrep 参数兼容、所有正则语义或所有场景都更快。

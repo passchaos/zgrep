@@ -18,7 +18,9 @@ pub const Lowered = struct {
         allocator.free(self.bytes);
     }
 
-    /// Marker literals become real byte comparisons. Drop derived caches,
+    /// Only generated tagged atomic byte atoms turn markers into comparisons.
+    /// Natural Unicode literals/classes retain their Unicode interpretation.
+    /// Drop derived caches,
     /// whose literal/rune summaries described the temporary marker program.
     /// The generated lazy byte prefix and reset-start preserve full context
     /// while searching continuation-byte positions that regexz otherwise skips.
@@ -26,14 +28,18 @@ pub const Lowered = struct {
         if (!self.byte_mode) return regex.program.instructions.len;
         const old = regex.program;
         var body_limit: ?usize = null;
-        for (@constCast(old.instructions), 0..) |*instruction, index| switch (instruction.*) {
-            .literal_rune => |literal| {
-                if (isMarker(literal.value)) instruction.* = .{ .literal_byte = .{ .value = @intCast(literal.value - marker_base), .next = literal.next } };
+        const instructions = @constCast(old.instructions);
+        for (instructions, 0..) |*instruction, index| switch (instruction.*) {
+            .atomic => |atomic| {
+                // A positive empty lookahead is a noncapturing provenance
+                // tag emitted only by byteSet. Rust has no user lookahead,
+                // and mixed regexz lookarounds are rejected by lower().
+                const tag = instructions[atomic.child];
+                if (tag != .lookaround or tag.lookaround.negative or tag.lookaround.behind or
+                    instructions[tag.lookaround.child] != .sub_accept) continue;
+                try patchByteTree(instructions, tag.lookaround.next);
             },
             .reset_start => body_limit = index,
-            .consume => |consume| if (markerSet(consume.set)) return error.UnsupportedRegexFeature,
-            .star => |star| if (markerSet(star.set)) return error.UnsupportedRegexFeature,
-            .lookahead => |look| if (markerSet(look.set)) return error.UnsupportedRegexFeature,
             else => {},
         };
         regex.program = .{
@@ -274,7 +280,6 @@ const Lowerer = struct {
 
     fn literal(self: *Lowerer, at: *usize, quoted: bool) !void {
         const value = try scalar(self.pattern, at);
-        if (isMarker(value)) return error.UnsupportedRegexFeature;
         if (!self.state.unicode) {
             var encoded: [4]u8 = undefined;
             const length = try std.unicode.utf8Encode(value, &encoded);
@@ -295,7 +300,6 @@ const Lowerer = struct {
         if (escape_byte == 'x' or escape_byte == 'u' or escape_byte == 'U') {
             const braced = at.* < self.pattern.len and self.pattern[at.*] == '{';
             const value = try hex(self.pattern, at, escape_byte);
-            if (isMarker(value)) return error.UnsupportedRegexFeature;
             if (!self.state.unicode and escape_byte == 'x' and !braced) return self.byteLiteral(@intCast(value));
             if (!self.state.unicode) {
                 var encoded: [4]u8 = undefined;
@@ -395,7 +399,12 @@ const Lowerer = struct {
             }
             try self.append("\\C");
         } else {
-            try self.append("(?:");
+            const has_markers = std.mem.indexOfScalar(bool, allowed[128..], true) != null;
+            // Keep the whole byte class separate from adjacent Unicode
+            // alternatives. The empty lookahead tags its instruction tree
+            // without adding a capture or consuming input. Keeping the class
+            // alternatives together also preserves compile-time byte bans.
+            try self.append(if (has_markers) "(?>(?=)(?:" else "(?:");
             var emitted = false;
             if (std.mem.indexOfScalar(bool, allowed[0..128], true) != null) {
                 try self.asciiSet(allowed);
@@ -408,7 +417,7 @@ const Lowerer = struct {
                 emitted = true;
             };
             if (!emitted) try self.append("(?!)");
-            try self.append(")");
+            try self.append(if (has_markers) "))" else ")");
         }
         try self.append(")");
     }
@@ -442,7 +451,6 @@ const Lowerer = struct {
                 if (escape_byte == 'u' or escape_byte == 'U' or escape_byte == 'x') {
                     at += 2;
                     const value = try hex(text, &at, escape_byte);
-                    if (isMarker(value)) return error.UnsupportedRegexFeature;
                     var buffer: [16]u8 = undefined;
                     try self.append(try std.fmt.bufPrint(&buffer, "\\x{{{x}}}", .{value}));
                     continue;
@@ -453,8 +461,7 @@ const Lowerer = struct {
             }
             if (text[at] >= 128) {
                 const start = at;
-                const value = try scalar(text, &at);
-                if (isMarker(value)) return error.UnsupportedRegexFeature;
+                _ = try scalar(text, &at);
                 try self.append(text[start..at]);
             } else {
                 try self.out.append(self.allocator, text[at]);
@@ -554,8 +561,27 @@ fn classEnd(text: []const u8, begin: usize) !usize {
 fn isMarker(value: u21) bool {
     return value >= marker_base and value < marker_base + 256;
 }
-fn markerSet(set: regexz.model.Set) bool {
-    if (set.ranges.len == 0) return false;
-    for (set.ranges) |range| if (!isMarker(range.first) or !isMarker(range.last)) return false;
-    return true;
+
+/// The compiler emits a tagged byte atom as one class leaf or an alternation
+/// of leaves, all ending at sub_accept. Check that invariant before modifying
+/// instructions; no Unicode set outside this generated tree is inspected.
+fn patchByteTree(instructions: []regexz.model.Instruction, index: usize) regexz.Error!void {
+    switch (instructions[index]) {
+        .split => |split| {
+            if (!split.alternation) return error.UnsupportedRegexFeature;
+            try patchByteTree(instructions, split.left);
+            try patchByteTree(instructions, split.right);
+        },
+        .literal_rune => |literal| {
+            if (!isMarker(literal.value) or instructions[literal.next] != .sub_accept) return error.UnsupportedRegexFeature;
+            instructions[index] = .{ .literal_byte = .{ .value = @intCast(literal.value - marker_base), .next = literal.next } };
+        },
+        .literal_byte => |literal| {
+            if (instructions[literal.next] != .sub_accept) return error.UnsupportedRegexFeature;
+        },
+        .consume => |consume| {
+            if (!consume.set.ascii_only or instructions[consume.next] != .sub_accept) return error.UnsupportedRegexFeature;
+        },
+        else => return error.UnsupportedRegexFeature,
+    }
 }

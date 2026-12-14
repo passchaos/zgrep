@@ -1,17 +1,34 @@
 //! Byte-oriented literal search with a SIMD candidate filter.
 const std = @import("std");
+const builtin = @import("builtin");
+const regexz = @import("regexz");
+const Span = @import("regex/captures.zig").Span;
+const MultiFilter = @typeInfo(@FieldType(regexz.ReplaceWorkspace, "literal_set_multi")).optional.child;
+const FirstFilter = @FieldType(regexz.ReplaceWorkspace, "first_filter");
 
 pub const Literal = struct {
     allocator: std.mem.Allocator,
     needle: []u8,
     ascii_insensitive: bool,
+    first_filter: ?FirstFilter = null,
 
     pub fn init(allocator: std.mem.Allocator, needle: []const u8, ascii_insensitive: bool) !Literal {
         const owned = try allocator.dupe(u8, needle);
         if (ascii_insensitive) for (owned) |*byte| {
             byte.* = std.ascii.toLower(byte.*);
         };
-        return .{ .allocator = allocator, .needle = owned, .ascii_insensitive = ascii_insensitive };
+        var first_filter: ?FirstFilter = null;
+        if (owned.len != 0 and owned[0] < 128) {
+            var first_set: regexz.model.FirstSet = .{};
+            const byte = owned[0];
+            first_set.ascii[byte >> 6] |= @as(u64, 1) << @intCast(byte & 63);
+            if (ascii_insensitive and byte >= 'a' and byte <= 'z') {
+                const upper = byte - 32;
+                first_set.ascii[upper >> 6] |= @as(u64, 1) << @intCast(upper & 63);
+            }
+            first_filter = FirstFilter.init(first_set);
+        }
+        return .{ .allocator = allocator, .needle = owned, .ascii_insensitive = ascii_insensitive, .first_filter = first_filter };
     }
 
     pub fn deinit(self: *Literal) void {
@@ -29,15 +46,56 @@ pub const Literal = struct {
         const first: Vec = @splat(self.needle[0]);
         const last: Vec = @splat(self.needle[self.needle.len - 1]);
         const limit = input.len - self.needle.len;
+        const candidate_bytes = input[0 .. limit + 1];
+        const buffered_gaps = self.first_filter != null;
         var offset = from;
-        while (limit - offset >= 31) : (offset += 32) {
-            var a: Vec = input[offset..][0..32].*;
-            var b: Vec = input[offset + self.needle.len - 1 ..][0..32].*;
-            if (self.ascii_insensitive) {
-                a = lower(a);
-                b = lower(b);
+        var empty_windows: u3 = 0;
+        while (limit - offset >= 31) {
+            if (buffered_gaps and limit - offset >= 127) {
+                const head = self.pairWindow(input, offset, first, last);
+                if (self.verifyWindow(input, offset, head.bits)) |found| return found;
+                var all_empty = !head.has_first;
+                var bits: u128 = 0;
+                inline for (1..4) |index| {
+                    const window = self.pairWindow(input, offset + index * 32, first, last);
+                    all_empty = all_empty and !window.has_first;
+                    bits |= @as(u128, window.bits) << (index * 32);
+                }
+                if (self.verifyWindow(input, offset, bits)) |found| return found;
+                if (limit - offset < 128) return null;
+                offset += 128;
+                empty_windows = 0;
+                if (all_empty) offset = self.findFirst(candidate_bytes, offset) orelse return null;
+                continue;
             }
-            var candidates: u32 = @bitCast((a == first) & (b == last));
+            var a: Vec = input[offset..][0..32].*;
+            if (self.ascii_insensitive) a = lower(a);
+            const first_candidates = a == first;
+            if (!@reduce(.Or, first_candidates)) {
+                // A short empty gap can still precede frequent false first
+                // bytes (for example, the n in token). Avoid repeatedly
+                // restarting the generic scanner until one complete native
+                // 128-byte batch has been observed without any first byte.
+                if (limit - offset < 32) return null;
+                offset += 32;
+                if (!buffered_gaps) {
+                    // Preserve the exact non-ASCII byte scanner's established
+                    // path; the costly restart is in the ASCII FirstFilter.
+                    offset = self.findFirst(candidate_bytes, offset) orelse return null;
+                } else {
+                    empty_windows += 1;
+                    if (empty_windows == 4) {
+                        offset = self.findFirst(candidate_bytes, offset) orelse return null;
+                        empty_windows = 0;
+                    }
+                }
+                continue;
+            }
+            empty_windows = 0;
+            var b: Vec = input[offset + self.needle.len - 1 ..][0..32].*;
+            if (self.ascii_insensitive) b = lower(b);
+            // Dense windows retain the original two-byte candidate filter.
+            var candidates: u32 = @bitCast(first_candidates & (b == last));
             while (candidates != 0) {
                 const at = offset + @ctz(candidates);
                 if (self.equal(input[at..][0..self.needle.len])) return at;
@@ -45,12 +103,43 @@ pub const Literal = struct {
             }
             // The next vector may start beyond the last possible candidate.
             if (limit - offset < 32) return null;
+            offset += 32;
         }
-        while (offset <= limit) : (offset += 1) {
-            const byte = if (self.ascii_insensitive) std.ascii.toLower(input[offset]) else input[offset];
-            if (byte == self.needle[0] and self.equal(input[offset..][0..self.needle.len])) return offset;
+        while (offset <= limit) {
+            const at = self.findFirst(candidate_bytes, offset) orelse return null;
+            if (self.equal(input[at..][0..self.needle.len])) return at;
+            if (at == limit) return null;
+            offset = at + 1;
         }
         return null;
+    }
+
+    const PairWindow = struct { bits: u32, has_first: bool };
+    inline fn pairWindow(self: *const Literal, input: []const u8, offset: usize, first: @Vector(32, u8), last: @Vector(32, u8)) PairWindow {
+        var a: @Vector(32, u8) = input[offset..][0..32].*;
+        if (self.ascii_insensitive) a = lower(a);
+        const candidates = a == first;
+        if (!@reduce(.Or, candidates)) return .{ .bits = 0, .has_first = false };
+        var b: @Vector(32, u8) = input[offset + self.needle.len - 1 ..][0..32].*;
+        if (self.ascii_insensitive) b = lower(b);
+        return .{ .bits = @bitCast(candidates & (b == last)), .has_first = true };
+    }
+
+    inline fn verifyWindow(self: *const Literal, input: []const u8, base: usize, bits_in: anytype) ?usize {
+        var bits = bits_in;
+        while (bits != 0) {
+            const at = base + @ctz(bits);
+            if (self.equal(input[at..][0..self.needle.len])) return at;
+            bits &= bits - 1;
+        }
+        return null;
+    }
+
+    inline fn findFirst(self: *const Literal, input: []const u8, from: usize) ?usize {
+        if (self.first_filter) |*filter| return filter.indexOf(input, from);
+        // FirstSet represents non-ASCII runes conservatively. A literal needs
+        // the exact byte, which the standard scalar scanner already supports.
+        return std.mem.indexOfScalarPos(u8, input, from, self.needle[0]);
     }
 
     fn equal(self: *const Literal, candidate: []const u8) bool {
@@ -67,6 +156,240 @@ pub const Literal = struct {
         return @select(u8, uppercase, bytes | @as(Vec, @splat(0x20)), bytes);
     }
 };
+
+/// One candidate scan for all literal patterns. Descriptors are owned, while
+/// their bytes remain borrowed from the owning matcher's Literal entries.
+/// ASCII-insensitive descriptors must already be folded, as Literal.init does.
+pub const LiteralSet = struct {
+    allocator: std.mem.Allocator,
+    needles: []const []const u8,
+    ascii_insensitive: bool,
+    multi: ?MultiFilter = null,
+    first: FirstFilter,
+    all_first_ascii: bool = true,
+    empty: bool = false,
+    bytes: [256]bool = @splat(false),
+    splats: [16]@Vector(32, u8) = undefined,
+    count: usize = 0,
+    too_many: bool = false,
+
+    pub const Found = struct { span: Span, pattern_index: usize };
+
+    pub fn init(allocator: std.mem.Allocator, needles: []const []const u8, insensitive: bool) !LiteralSet {
+        return initOwned(allocator, try allocator.dupe([]const u8, needles), insensitive);
+    }
+
+    /// Transfers ownership of descriptors; initialization needs no allocation.
+    pub fn initOwned(allocator: std.mem.Allocator, needles: []const []const u8, insensitive: bool) LiteralSet {
+        var first_set: regexz.model.FirstSet = .{};
+        var self = LiteralSet{ .allocator = allocator, .needles = needles, .ascii_insensitive = insensitive, .first = undefined };
+        for (needles) |needle| {
+            if (needle.len == 0) {
+                self.empty = true;
+                continue;
+            }
+            const byte = if (insensitive) std.ascii.toLower(needle[0]) else needle[0];
+            if (!self.bytes[byte]) {
+                if (self.count < self.splats.len) {
+                    self.splats[self.count] = @splat(byte);
+                    self.count += 1;
+                } else self.too_many = true;
+                self.bytes[byte] = true;
+            }
+            if (byte < 128) {
+                first_set.ascii[byte >> 6] |= @as(u64, 1) << @intCast(byte & 63);
+                if (insensitive and byte >= 'a' and byte <= 'z') {
+                    const upper = byte - 32;
+                    first_set.ascii[upper >> 6] |= @as(u64, 1) << @intCast(upper & 63);
+                }
+            } else self.all_first_ascii = false;
+        }
+        self.first = FirstFilter.init(first_set);
+        self.multi = MultiFilter.initAny(needles);
+        return self;
+    }
+
+    pub fn deinit(self: *LiteralSet) void {
+        self.allocator.free(self.needles);
+        self.* = undefined;
+    }
+
+    /// Verify every pattern at the first candidate before moving on, retaining
+    /// source priority even when an earlier literal fails word/line boundaries.
+    pub fn find(self: *LiteralSet, input: []const u8, from: usize, context: anytype, comptime accept: fn (@TypeOf(context), Span) bool) ?Found {
+        if (from > input.len) return null;
+        var cursor = from;
+        while (cursor <= input.len) {
+            const at = if (self.empty) cursor else self.candidate(input, cursor) orelse return null;
+            for (self.needles, 0..) |needle, index| {
+                if (needle.len > input.len - at) continue;
+                const bytes = input[at..][0..needle.len];
+                const equal = if (self.ascii_insensitive) std.ascii.eqlIgnoreCase(needle, bytes) else std.mem.eql(u8, needle, bytes);
+                const span = Span{ .start = at, .end = at + needle.len };
+                if (equal and accept(context, span)) return .{ .span = span, .pattern_index = index };
+            }
+            if (at == input.len) return null;
+            cursor = at + 1;
+        }
+        return null;
+    }
+
+    fn candidate(self: *LiteralSet, input: []const u8, from: usize) ?usize {
+        if (self.multi) |*filter| {
+            if (!self.ascii_insensitive) {
+                if (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2) and filter.pair_count <= 2)
+                    return self.wideCandidate(filter, input, from);
+                return filter.indexOf(input, from);
+            }
+            var ignored: usize = undefined;
+            return filter.indexOfCaseless(input, from, &ignored);
+        }
+        if (self.all_first_ascii) return self.first.indexOf(input, from);
+        var cursor = from;
+        if (!self.too_many and self.count != 0) {
+            while (input.len - cursor >= 32) : (cursor += 32) {
+                var chunk: @Vector(32, u8) = input[cursor..][0..32].*;
+                if (self.ascii_insensitive) chunk = Literal.lower(chunk);
+                var matching = chunk == self.splats[0];
+                for (self.splats[1..self.count]) |splat| matching = matching | (chunk == splat);
+                const bits: u32 = @bitCast(matching);
+                if (bits != 0) return cursor + @ctz(bits);
+            }
+        }
+        while (cursor < input.len) : (cursor += 1) {
+            const byte = if (self.ascii_insensitive) std.ascii.toLower(input[cursor]) else input[cursor];
+            if (self.bytes[byte]) return cursor;
+        }
+        return null;
+    }
+
+    /// Reuse regexz's prepared pairs/third bytes with AVX2 width for tiny sets.
+    /// Larger sets retain its nibble-table scanner instead of an O(P) lane test.
+    fn wideCandidate(self: *const LiteralSet, filter: *const MultiFilter, input: []const u8, from: usize) ?usize {
+        var offset = from;
+        while (input.len - offset >= 34) {
+            const first = wideBits(filter, input, offset);
+            if (first != 0) {
+                if (self.verifyBits(input, offset, first)) |found| return found;
+                offset += 32;
+            } else if (input.len - offset >= 130) {
+                // Pipeline independent windows only after the nearest one
+                // missed, so dense matches do not pay for distant loads.
+                var bits: u128 = 0;
+                inline for (1..4) |index| bits |= @as(u128, wideBits(filter, input, offset + index * 32)) << (index * 32);
+                if (self.verifyBits(input, offset, bits)) |found| return found;
+                offset += 128;
+            } else offset += 32;
+        }
+        return filter.indexOf(input, offset);
+    }
+
+    inline fn wideBits(filter: *const MultiFilter, input: []const u8, offset: usize) u32 {
+        const Vec = @Vector(32, u8);
+        const first: Vec = input[offset..][0..32].*;
+        var possible = first == @as(Vec, @splat(filter.first_splats[0][0]));
+        if (filter.pair_count == 2) possible = possible | (first == @as(Vec, @splat(filter.first_splats[1][0])));
+        if (!@reduce(.Or, possible)) return 0;
+        const second: Vec = input[offset + 1 ..][0..32].*;
+        var matching = (first == @as(Vec, @splat(filter.first_splats[0][0]))) & (second == @as(Vec, @splat(filter.second_splats[0][0])));
+        if (filter.pair_count == 2) matching = matching | ((first == @as(Vec, @splat(filter.first_splats[1][0]))) & (second == @as(Vec, @splat(filter.second_splats[1][0]))));
+        if (filter.use_third and @reduce(.Or, matching)) {
+            const third: Vec = input[offset + 2 ..][0..32].*;
+            var allowed: @Vector(32, bool) = @splat(false);
+            for (filter.third_splats[0..filter.third_count]) |splat| allowed = allowed | (third == @as(Vec, @splat(splat[0])));
+            matching = matching & allowed;
+        }
+        return @bitCast(matching);
+    }
+
+    fn verifyBits(self: *const LiteralSet, input: []const u8, base: usize, bits_in: anytype) ?usize {
+        var bits = bits_in;
+        while (bits != 0) {
+            const at = base + @ctz(bits);
+            bits &= bits - 1;
+            for (self.needles) |needle| {
+                if (needle.len <= input.len - at and std.mem.eql(u8, needle, input[at..][0..needle.len])) return at;
+            }
+        }
+        return null;
+    }
+};
+
+fn acceptAll(_: void, _: Span) bool {
+    return true;
+}
+
+test "literal set scans absent and dense patterns together and keeps source ties" {
+    var set = try LiteralSet.init(std.testing.allocator, &.{ "absent", "needle", "need" }, false);
+    defer set.deinit();
+    const input = "needle\nneedle\n";
+    const first = set.find(input, 0, {}, acceptAll).?;
+    try std.testing.expectEqual(@as(usize, 1), first.pattern_index);
+    try std.testing.expectEqual(Span{ .start = 0, .end = 6 }, first.span);
+    try std.testing.expectEqual(Span{ .start = 7, .end = 13 }, set.find(input, 6, {}, acceptAll).?.span);
+    try std.testing.expect(set.find(input, input.len, {}, acceptAll) == null);
+}
+
+test "literal set retries tied patterns after a rejected boundary and preserves empty priority" {
+    const Accept = struct {
+        fn long(_: void, span: Span) bool {
+            return span.end - span.start == 2;
+        }
+    };
+    var short = try LiteralSet.init(std.testing.allocator, &.{ "a", "ab" }, false);
+    defer short.deinit();
+    try std.testing.expectEqual(@as(usize, 1), short.find("ab", 0, {}, Accept.long).?.pattern_index);
+    var empty = try LiteralSet.init(std.testing.allocator, &.{ "absent", "a", "" }, false);
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 1), empty.find("a", 0, {}, acceptAll).?.pattern_index);
+    try std.testing.expectEqual(@as(usize, 2), empty.find("a", 1, {}, acceptAll).?.pattern_index);
+}
+
+test "literal set preserves byte candidates and ASCII folding" {
+    var set = try LiteralSet.init(std.testing.allocator, &.{ "\xff", "a" }, false);
+    defer set.deinit();
+    try std.testing.expectEqual(Span{ .start = 1, .end = 2 }, set.find("x\xffa", 0, {}, acceptAll).?.span);
+    var folded = try LiteralSet.init(std.testing.allocator, &.{ "foo", "bar" }, true);
+    defer folded.deinit();
+    try std.testing.expectEqual(@as(usize, 0), folded.find("xFOO", 0, {}, acceptAll).?.pattern_index);
+}
+
+test "literal set agrees with naive byte matching at every offset" {
+    var random = std.Random.DefaultPrng.init(0x7365_745f_7267);
+    var bytes: [193]u8 = undefined;
+    for ([_][]const []const u8{
+        &.{ "a", "ab", "abc", "missing", "\xff", "猫" },
+        &.{ "a", "ab", "abc", "missing", "\xff", "猫", "" },
+        &.{ "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh", "ii", "jj", "kk", "ll", "mm", "nn", "oo", "pp", "qq", "rr" },
+    }) |patterns| {
+        for ([_]bool{ false, true }) |insensitive| {
+            var set = try LiteralSet.init(std.testing.allocator, patterns, insensitive);
+            defer set.deinit();
+            for (0..8) |_| {
+                random.random().bytes(&bytes);
+                @memcpy(bytes[31..34], "abc");
+                @memcpy(bytes[64..67], "猫");
+                @memcpy(bytes[128..130], "rr");
+                for (0..bytes.len + 2) |from| {
+                    var expected: ?LiteralSet.Found = null;
+                    var at = from;
+                    outer: while (at <= bytes.len) : (at += 1) {
+                        for (patterns, 0..) |needle, index| {
+                            if (needle.len > bytes.len - at) continue;
+                            const candidate = bytes[at..][0..needle.len];
+                            const equal = if (insensitive) std.ascii.eqlIgnoreCase(needle, candidate) else std.mem.eql(u8, needle, candidate);
+                            if (equal) {
+                                expected = .{ .span = .{ .start = at, .end = at + needle.len }, .pattern_index = index };
+                                break :outer;
+                            }
+                        }
+                    }
+                    try std.testing.expectEqual(expected, set.find(&bytes, from, {}, acceptAll));
+                }
+            }
+        }
+    }
+}
 
 test "SIMD candidates preserve leftmost position and verify full literal" {
     var value = try Literal.init(std.testing.allocator, "abca", false);
@@ -91,6 +414,98 @@ test "literal search handles ASCII folding empty needles and short tails" {
     try std.testing.expectEqual(@as(?usize, null), empty.find("abc", 4));
 }
 
+test "single literal candidate gaps retain full verification and the last valid start" {
+    var value = try Literal.init(std.testing.allocator, "needle", false);
+    defer value.deinit();
+    var input: [4099]u8 = @splat('x');
+    @memcpy(input[31..37], "nxxdle");
+    @memcpy(input[2047..2053], "needle");
+    @memcpy(input[4093..], "needle");
+    try std.testing.expectEqual(@as(?usize, 2047), value.find(&input, 0));
+    try std.testing.expectEqual(@as(?usize, 4093), value.find(&input, 2048));
+    try std.testing.expectEqual(@as(?usize, 4093), value.find(&input, 4093));
+    try std.testing.expect(value.find(&input, 4094) == null);
+    try std.testing.expect(value.find(&input, std.math.maxInt(usize)) == null);
+    // A first byte in the physical tail cannot fit the longer literal.
+    input[input.len - 1] = 'z';
+    var absent = try Literal.init(std.testing.allocator, "zgrep_absent_marker", false);
+    defer absent.deinit();
+    try std.testing.expect(absent.find(&input, 0) == null);
+}
+
+test "single literal dense candidates and repeated prefixes agree at every offset" {
+    const samples = [_]struct { needle: []const u8, bytes: []const u8 }{
+        .{ .needle = "alpha", .bytes = ("alpha " ** 96) ++ "alpha" },
+        .{ .needle = "aaaaa", .bytes = ("aaaaX" ** 96) ++ "aaaaa" },
+        .{ .needle = "aba", .bytes = ("ab" ** 96) ++ "a" },
+    };
+    for (samples) |sample| {
+        var value = try Literal.init(std.testing.allocator, sample.needle, false);
+        defer value.deinit();
+        for (0..sample.bytes.len + 2) |from| {
+            const expected = if (from <= sample.bytes.len) std.mem.indexOfPos(u8, sample.bytes, from, sample.needle) else null;
+            try std.testing.expectEqual(expected, value.find(sample.bytes, from));
+        }
+    }
+}
+
+test "single literal candidate filters preserve ASCII folding arbitrary bytes and offsets" {
+    var random = std.Random.DefaultPrng.init(0x6361_6e64_6964_6174);
+    var baseline: [513]u8 = undefined;
+    random.random().bytes(&baseline);
+    const samples = [_]struct { needle: []const u8, insensitive: bool }{
+        .{ .needle = "\x00Ab\xff", .insensitive = true },
+        .{ .needle = "\xffA\x80", .insensitive = true },
+        .{ .needle = "Éa", .insensitive = true },
+        .{ .needle = "Foo", .insensitive = true },
+        .{ .needle = "\x7f", .insensitive = true },
+        .{ .needle = "A", .insensitive = true },
+        .{ .needle = "\x00", .insensitive = false },
+        .{ .needle = "é", .insensitive = false },
+        .{ .needle = "", .insensitive = false },
+    };
+    for (samples) |sample| {
+        var bytes = baseline;
+        for ([_]usize{ 0, 31, 63, 127, 256, 508 }) |position| {
+            for (sample.needle, 0..) |byte, index| {
+                bytes[position + index] = if (sample.insensitive and index % 2 == 0) std.ascii.toUpper(byte) else byte;
+            }
+        }
+        var value = try Literal.init(std.testing.allocator, sample.needle, sample.insensitive);
+        defer value.deinit();
+        for (0..bytes.len + 2) |from| {
+            var expected: ?usize = null;
+            if (from <= bytes.len and sample.needle.len <= bytes.len - from) {
+                var at = from;
+                while (at <= bytes.len - sample.needle.len) : (at += 1) {
+                    const candidate = bytes[at..][0..sample.needle.len];
+                    const equal = if (sample.insensitive) std.ascii.eqlIgnoreCase(sample.needle, candidate) else std.mem.eql(u8, sample.needle, candidate);
+                    if (equal) {
+                        expected = at;
+                        break;
+                    }
+                }
+            }
+            try std.testing.expectEqual(expected, value.find(&bytes, from));
+        }
+    }
+}
+
+test "single literal cached filters own their pattern and allocate only during initialization" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var pattern = "Foo".*;
+    var value = try Literal.init(failing.allocator(), &pattern, true);
+    defer value.deinit();
+    @memset(&pattern, 'x');
+    const allocations = failing.alloc_index;
+    failing.fail_index = allocations;
+    var input: [513]u8 = @splat('x');
+    @memcpy(input[510..], "FOO");
+    try std.testing.expectEqual(@as(?usize, 510), value.find(&input, 0));
+    try std.testing.expect(value.find(&input, 511) == null);
+    try std.testing.expectEqual(allocations, failing.alloc_index);
+}
+
 test "SIMD scan agrees with standard literal search at every offset" {
     var random = std.Random.DefaultPrng.init(0x757a_6772_6570);
     const rng = random.random();
@@ -106,6 +521,21 @@ test "SIMD scan agrees with standard literal search at every offset" {
         for (0..input.len + 2) |from| {
             const expected = if (from <= input.len) std.mem.indexOfPos(u8, &input, from, needle[0..length]) else null;
             try std.testing.expectEqual(expected, value.find(&input, from));
+        }
+    }
+}
+
+test "short empty windows and false prefix candidates preserve every valid start" {
+    var bytes: [513]u8 = @splat('x');
+    @memcpy(bytes[96..102], "nZZZZe");
+    @memcpy(bytes[223..229], "needle");
+    @memcpy(bytes[400..406], "NEEDLE");
+    for ([_]bool{ false, true }) |insensitive| {
+        var literal = try Literal.init(std.testing.allocator, "needle", insensitive);
+        defer literal.deinit();
+        for (0..bytes.len + 2) |from| {
+            const expected: ?usize = if (from <= 223) 223 else if (insensitive and from <= 400) 400 else null;
+            try std.testing.expectEqual(expected, literal.find(&bytes, from));
         }
     }
 }

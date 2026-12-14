@@ -238,9 +238,25 @@ pub const Decoder = struct {
                     cursor += 64;
                     continue;
                 }
-                // Consume this failed window with the existing scalar decoder
-                // before probing again; mixed text avoids overlapping loads.
-                scalar_units = 32;
+                const non_ascii = (high != @as(@Vector(32, u8), @splat(0))) |
+                    (low >= @as(@Vector(32, u8), @splat(0x80)));
+                if (std.simd.countTrues(non_ascii) <= 4) {
+                    // Sparse windows still contain long ASCII runs. Copy the
+                    // known prefix, then let the existing decoder handle the
+                    // first non-ASCII unit, including BOMs and surrogates.
+                    const prefix: usize = std.simd.firstTrue(non_ascii).?;
+                    if (prefix != 0) {
+                        const ascii: [32]u8 = low;
+                        try self.output.appendSlice(self.allocator, ascii[0..prefix]);
+                        self.state.payload_start = false;
+                        cursor += prefix * 2;
+                    }
+                    scalar_units = 1;
+                } else {
+                    // Dense windows retain bounded scalar work before another
+                    // probe, avoiding repeated overlapping vector loads.
+                    scalar_units = 32;
+                }
             }
             try self.acceptUnit(std.mem.readInt(u16, input[cursor..][0..2], endian));
             cursor += 2;
@@ -521,6 +537,91 @@ test "stream decoder UTF16 ASCII blocks preserve boundaries surrogates BOM and c
             if (sample.odd) |byte| input[byte_count - 1] = byte;
             for (0..input.len + 1) |cut| try checkUtf16VectorSplit(input, sample.expected, cut);
         }
+    }
+}
+
+const sparse_utf16_row = ([_]u16{'f'} ** 10) ++ [_]u16{0x732b} ++
+    ([_]u16{'a'} ** 12) ++ [_]u16{0x732b} ++ ([_]u16{'p'} ** 103) ++ [_]u16{'\n'};
+const sparse_utf16_text = ("f" ** 10) ++ "猫" ++ ("a" ** 12) ++ "猫" ++ ("p" ** 103) ++ "\n";
+const dense_utf16_pairs = [_]u16{'A'} ++ ([_]u16{ 0xd83d, 0xde00 } ** 16) ++ ([_]u16{'B'} ** 64);
+const dense_utf16_text = "A" ++ ("😀" ** 16) ++ ("B" ** 64);
+
+fn utf16TestStorage(units: []const u16, endian: std.builtin.Endian) ![]u8 {
+    const storage = try std.testing.allocator.alloc(u8, 1 + 2 + units.len * 2);
+    const bytes = storage[1..];
+    std.mem.writeInt(u16, bytes[0..2], 0xfeff, endian);
+    for (units, 0..) |unit, index| std.mem.writeInt(u16, bytes[2 + index * 2 ..][0..2], unit, endian);
+    return storage;
+}
+
+test "stream decoder sparse UTF16 prefixes preserve mixed dense and surrogate regions" {
+    const rows_then_dense = (sparse_utf16_row ** 3) ++ ([_]u16{0x4e2d} ** 32) ++ sparse_utf16_row ++ ([_]u16{'z'} ** 64);
+    const mixed_text = (sparse_utf16_text ** 3) ++ ("中" ** 32) ++ sparse_utf16_text ++ ("z" ** 64);
+    const dense_bom = ([_]u16{0xfeff} ** 8) ++ ([_]u16{'A'} ** 64);
+    const sparse_scalars = ([_]u16{'A'} ** 20) ++ [_]u16{ 0x732b, 0x00e9, 0xd83d, 0xde00, 0, '\n' } ++ ([_]u16{'B'} ** 64);
+    const samples = [_]struct { units: []const u16, text: []const u8 }{
+        .{ .units = &sparse_utf16_row, .text = sparse_utf16_text },
+        .{ .units = &rows_then_dense, .text = mixed_text },
+        .{ .units = &dense_utf16_pairs, .text = dense_utf16_text },
+        .{ .units = &dense_bom, .text = ("\u{feff}" ** 7) ++ ("A" ** 64) },
+        .{ .units = &sparse_scalars, .text = ("A" ** 20) ++ "猫é😀\x00\n" ++ ("B" ** 64) },
+    };
+    for ([_]std.builtin.Endian{ .little, .big }) |endian| {
+        for (samples) |sample| {
+            const storage = try utf16TestStorage(sample.units, endian);
+            defer std.testing.allocator.free(storage);
+            const input = storage[1..];
+            for (0..input.len + 1) |cut| try checkUtf16VectorSplit(input, sample.text, cut);
+            for ([_]usize{ 1, 2, 3, 7, 31, 32, 63, 64, 65, 127, 128, 129, 257 }) |size| {
+                var decoder = Decoder.init(std.testing.allocator);
+                defer decoder.deinit();
+                var actual: std.ArrayList(u8) = .empty;
+                defer actual.deinit(std.testing.allocator);
+                var offset: usize = 0;
+                while (offset < input.len) {
+                    const end = @min(input.len, offset + size);
+                    try actual.appendSlice(std.testing.allocator, try decoder.feed(input[offset..end], false));
+                    offset = end;
+                }
+                try actual.appendSlice(std.testing.allocator, try decoder.feed("", true));
+                try std.testing.expectEqualStrings(sample.text, actual.items);
+            }
+        }
+    }
+}
+
+fn sparseUtf16AllocationTest(allocator: std.mem.Allocator, endian: std.builtin.Endian) !void {
+    const units = (sparse_utf16_row ** 8) ++ dense_utf16_pairs;
+    const expected = (sparse_utf16_text ** 8) ++ dense_utf16_text;
+    const storage = try utf16TestStorage(&units, endian);
+    defer std.testing.allocator.free(storage);
+    var decoder = Decoder.init(allocator);
+    defer decoder.deinit();
+    try std.testing.expectEqualStrings(expected, try decoder.feed(storage[1..], true));
+}
+
+test "stream decoder sparse UTF16 allocation failures clean up both mixed paths" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sparseUtf16AllocationTest, .{std.builtin.Endian.little});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sparseUtf16AllocationTest, .{std.builtin.Endian.big});
+}
+
+test "stream decoder sparse-prefix OOM restores initial BOM and pending units" {
+    const units = [_]u16{0xfeff} ++ sparse_utf16_row;
+    for ([_]std.builtin.Endian{ .little, .big }) |endian| {
+        const storage = try utf16TestStorage(&units, endian);
+        defer std.testing.allocator.free(storage);
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+        const allocator = failing.allocator();
+        var decoder = Decoder.init(allocator);
+        defer decoder.deinit();
+        // Let the ASCII prefix fit, then fail the growth required by the cat.
+        // A retry must strip the initial payload BOM again and emit no duplicate.
+        try decoder.output.ensureTotalCapacityPrecise(allocator, 10);
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, decoder.feed(storage[1..], true));
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqualStrings(sparse_utf16_text, try decoder.feed(storage[1..], true));
     }
 }
 

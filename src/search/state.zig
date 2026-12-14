@@ -31,7 +31,8 @@ pub const State = struct {
     pub fn init(allocator: std.mem.Allocator, options: types.Options, sink: ?types.Sink, copy_history: bool) !State {
         const history = try allocator.alloc(Line, options.before_context);
         @memset(history, .{});
-        return .{ .allocator = allocator, .options = options, .sink = sink, .history = history, .copy_history = copy_history, .done = options.max_count == 0 };
+        const was_canceled = if (options.cancellation) |token| token.isCanceled() else false;
+        return .{ .allocator = allocator, .options = options, .sink = sink, .history = history, .copy_history = copy_history, .done = options.max_count == 0 or was_canceled, .stats = .{ .stopped = was_canceled } };
     }
 
     pub fn deinit(self: *State) void {
@@ -58,6 +59,10 @@ pub const State = struct {
     /// remain valid through callbacks; reader histories are copied into slots.
     pub fn push(self: *State, matcher: *Matcher, bytes: []const u8, terminated: bool) !void {
         if (self.done) return;
+        if (self.canceled()) {
+            _ = self.stop();
+            return;
+        }
         var content_end = bytes.len - @as(usize, @intFromBool(terminated));
         if (self.options.crlf and content_end > 0 and bytes[content_end - 1] == '\r') content_end -= 1;
         const content = bytes[0..content_end];
@@ -69,7 +74,7 @@ pub const State = struct {
         if (!limit_reached and is_match) {
             self.stats.matched_lines += 1;
             self.stats.match_groups += 1;
-            self.stats.matches += if (self.options.invert) 1 else try occurrences(matcher, content, found.?, terminated, self.options.count_matches);
+            self.stats.matches += if (self.options.invert) 1 else try occurrences(matcher, content, found.?, terminated, self.options.count_matches, self.options.cancellation);
             if (self.history_count != 0) {
                 const oldest = if (self.history_count == self.history.len) self.history_next else 0;
                 for (0..self.history_count) |i| {
@@ -119,6 +124,7 @@ pub const State = struct {
     }
 
     fn emit(self: *State, line: Line, kind: @FieldType(types.Event, "kind"), span: ?Span) !bool {
+        if (self.canceled()) return self.stop();
         if (kind == .match) self.last_match_end = line.offset + line.bytes.len;
         if (self.sink) |sink| {
             if (self.last_emitted != 0 and line.number > self.last_emitted + 1) {
@@ -135,14 +141,21 @@ pub const State = struct {
         self.stats.stopped = true;
         return false;
     }
+
+    fn canceled(self: *const State) bool {
+        return if (self.options.cancellation) |token| token.isCanceled() else false;
+    }
 };
 
-fn occurrences(matcher: *Matcher, input: []const u8, first: Span, terminated: bool, count_all: bool) !u64 {
+fn occurrences(matcher: *Matcher, input: []const u8, first: Span, terminated: bool, count_all: bool, cancellation: ?*const types.CancellationToken) !u64 {
     if (!count_all) return 1;
     var count: u64 = 1;
     var previous = first;
     var from = if (first.end > first.start) first.end else first.end + 1;
     while (from < input.len or (terminated and from == input.len)) {
+        if (cancellation) |token| {
+            if (token.isCanceled()) break;
+        }
         const span = try matcher.find(input, from) orelse break;
         if (!(span.start == span.end and previous.end == span.start and previous.start != previous.end)) count += 1;
         previous = span;
