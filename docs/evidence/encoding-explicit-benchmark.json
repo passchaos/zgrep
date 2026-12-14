@@ -1,0 +1,617 @@
+{
+  "kind": "zgrep-encoded-search-benchmark",
+  "started_at_utc": "2026-12-14T16:31:57.292280Z",
+  "build_label": "zig 0.16.0 ReleaseFast native bulk and workspace",
+  "executables": {
+    "rg": "/home/passchaos/Work/ripgrep/target/release/rg",
+    "zgrep": "/home/passchaos/project-z/zgrep/zig-out/bin/zgrep"
+  },
+  "sha256_start": {
+    "rg": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+    "zgrep": "15eeb2201d1b1bd7c9df315f52cb285ca9ba15df1d728e81cf7e1ede69dec36e"
+  },
+  "methodology": {
+    "samples": 7,
+    "cpu": 4,
+    "cache": "warm",
+    "verification": "exact count stdout and exit on every invocation",
+    "timing": "process wall time including startup and output capture"
+  },
+  "load_average_start": [
+    4.3056640625,
+    3.69921875,
+    3.25048828125
+  ],
+  "scenarios": [
+    {
+      "encoding": "utf-8",
+      "input_bytes": 8388709,
+      "rows": 63073,
+      "corpus_sha256": "48ac109dc3d752c6a9245b23a5c9841a6be7b9bb6c9d3464b544f4f9c79ab573",
+      "args": [
+        "--no-mmap",
+        "--color=never",
+        "--no-heading",
+        "--threads=1",
+        "-a",
+        "-E",
+        "utf-8",
+        "--count-matches",
+        "猫😀",
+        "encoded.log"
+      ],
+      "sample_orders": [
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ]
+      ],
+      "count_stdout": "63073\n",
+      "returncode": 0,
+      "verified": true,
+      "rg": {
+        "samples_seconds": [
+          0.006951638,
+          0.006499201,
+          0.006693299,
+          0.006993962,
+          0.006902623,
+          0.006494639,
+          0.00662789
+        ],
+        "median_seconds": 0.006693299,
+        "minimum_seconds": 0.006494639,
+        "maximum_seconds": 0.006993962,
+        "median_mib_per_second": 1195.2396450697865
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.007330786,
+          0.0070967,
+          0.006975835,
+          0.00714771,
+          0.007255662,
+          0.007119057,
+          0.007000244
+        ],
+        "median_seconds": 0.007119057,
+        "minimum_seconds": 0.006975835,
+        "maximum_seconds": 0.007330786,
+        "median_mib_per_second": 1123.7578686483275
+      },
+      "speedup_rg_over_zgrep": 0.9401946072351999
+    },
+    {
+      "encoding": "windows-1252",
+      "input_bytes": 8388608,
+      "rows": 65536,
+      "corpus_sha256": "16072e4f2818330374df97eedf0d96f651d3d8f27cd5443710e8ae243df7a1c3",
+      "args": [
+        "--no-mmap",
+        "--color=never",
+        "--no-heading",
+        "--threads=1",
+        "-a",
+        "-E",
+        "windows-1252",
+        "--count-matches",
+        "€é",
+        "encoded.log"
+      ],
+      "sample_orders": [
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ]
+      ],
+      "count_stdout": "65536\n",
+      "returncode": 0,
+      "verified": true,
+      "rg": {
+        "samples_seconds": [
+          0.007248245,
+          0.007310683,
+          0.007288209,
+          0.007059715,
+          0.007307461,
+          0.007053105,
+          0.007014315
+        ],
+        "median_seconds": 0.007248245,
+        "minimum_seconds": 0.007014315,
+        "maximum_seconds": 0.007310683,
+        "median_mib_per_second": 1103.7154511195467
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.006475069,
+          0.006280328,
+          0.006507536,
+          0.006411608,
+          0.006743318,
+          0.006278042,
+          0.006640375
+        ],
+        "median_seconds": 0.006475069,
+        "minimum_seconds": 0.006278042,
+        "maximum_seconds": 0.006743318,
+        "median_mib_per_second": 1235.5080694892981
+      },
+      "speedup_rg_over_zgrep": 1.1194081483919323
+    },
+    {
+      "encoding": "utf-16le",
+      "input_bytes": 8388612,
+      "rows": 32514,
+      "corpus_sha256": "459fb35555827d1ae837918335737071c01fb715faf8b2df012cd5a3f8b75255",
+      "args": [
+        "--no-mmap",
+        "--color=never",
+        "--no-heading",
+        "--threads=1",
+        "-a",
+        "-E",
+        "utf-16le",
+        "--count-matches",
+        "猫😀",
+        "encoded.log"
+      ],
+      "sample_orders": [
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ]
+      ],
+      "count_stdout": "32514\n",
+      "returncode": 0,
+      "verified": true,
+      "rg": {
+        "samples_seconds": [
+          0.006623253,
+          0.006264006,
+          0.006584796,
+          0.006234922,
+          0.006503241,
+          0.006270017,
+          0.006271827
+        ],
+        "median_seconds": 0.006271827,
+        "minimum_seconds": 0.006234922,
+        "maximum_seconds": 0.006623253,
+        "median_mib_per_second": 1275.5459955603471
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.009806305,
+          0.008288465,
+          0.008487629,
+          0.008045422,
+          0.008053919,
+          0.008048721,
+          0.008013171
+        ],
+        "median_seconds": 0.008053919,
+        "minimum_seconds": 0.008013171,
+        "maximum_seconds": 0.009806305,
+        "median_mib_per_second": 993.3057204445769
+      },
+      "speedup_rg_over_zgrep": 0.7787298332650229
+    },
+    {
+      "encoding": "gb18030",
+      "input_bytes": 8388709,
+      "rows": 63073,
+      "corpus_sha256": "02daeef0470247a19d52d115101e56aebd8e174e44fb5a17271e5d92fa1e7ff7",
+      "args": [
+        "--no-mmap",
+        "--color=never",
+        "--no-heading",
+        "--threads=1",
+        "-a",
+        "-E",
+        "gb18030",
+        "--count-matches",
+        "中文😀",
+        "encoded.log"
+      ],
+      "sample_orders": [
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ]
+      ],
+      "count_stdout": "63073\n",
+      "returncode": 0,
+      "verified": true,
+      "rg": {
+        "samples_seconds": [
+          0.008009986,
+          0.007890831,
+          0.008043312,
+          0.007932791,
+          0.008054441,
+          0.008678368,
+          0.008071691
+        ],
+        "median_seconds": 0.008043312,
+        "minimum_seconds": 0.007890831,
+        "maximum_seconds": 0.008678368,
+        "median_mib_per_second": 994.6271288625826
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.008196952,
+          0.00786359,
+          0.008022049,
+          0.007886127,
+          0.008324831,
+          0.008303036,
+          0.008542979
+        ],
+        "median_seconds": 0.008196952,
+        "minimum_seconds": 0.00786359,
+        "maximum_seconds": 0.008542979,
+        "median_mib_per_second": 975.9842830732639
+      },
+      "speedup_rg_over_zgrep": 0.981256447518541
+    },
+    {
+      "encoding": "big5",
+      "input_bytes": 8388640,
+      "rows": 64528,
+      "corpus_sha256": "952bfa725e1cbeb2b7e612213a7b81b2e5450279bdbf1be0f0ddb0db0f0c5aef",
+      "args": [
+        "--no-mmap",
+        "--color=never",
+        "--no-heading",
+        "--threads=1",
+        "-a",
+        "-E",
+        "big5",
+        "--count-matches",
+        "中文",
+        "encoded.log"
+      ],
+      "sample_orders": [
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ]
+      ],
+      "count_stdout": "64528\n",
+      "returncode": 0,
+      "verified": true,
+      "rg": {
+        "samples_seconds": [
+          0.007878367,
+          0.007788174,
+          0.007874365,
+          0.007748895,
+          0.007717049,
+          0.007453547,
+          0.007660069
+        ],
+        "median_seconds": 0.007748895,
+        "minimum_seconds": 0.007453547,
+        "maximum_seconds": 0.007878367,
+        "median_mib_per_second": 1032.409203838499
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.006824594,
+          0.006510809,
+          0.006613771,
+          0.006517796,
+          0.006503234,
+          0.006243148,
+          0.006195284
+        ],
+        "median_seconds": 0.006510809,
+        "minimum_seconds": 0.006195284,
+        "maximum_seconds": 0.006824594,
+        "median_mib_per_second": 1228.730641242605
+      },
+      "speedup_rg_over_zgrep": 1.190158550189385
+    },
+    {
+      "encoding": "shift_jis",
+      "input_bytes": 8388640,
+      "rows": 64528,
+      "corpus_sha256": "b3c2f268d00d66af99b5cb07cea6cb4aabd35b5204f8646457fa795a2602b5dd",
+      "args": [
+        "--no-mmap",
+        "--color=never",
+        "--no-heading",
+        "--threads=1",
+        "-a",
+        "-E",
+        "shift_jis",
+        "--count-matches",
+        "日本",
+        "encoded.log"
+      ],
+      "sample_orders": [
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ]
+      ],
+      "count_stdout": "64528\n",
+      "returncode": 0,
+      "verified": true,
+      "rg": {
+        "samples_seconds": [
+          0.007185113,
+          0.007412503,
+          0.007140851,
+          0.007729523,
+          0.007367495,
+          0.007569506,
+          0.007323594
+        ],
+        "median_seconds": 0.007367495,
+        "minimum_seconds": 0.007140851,
+        "maximum_seconds": 0.007729523,
+        "median_mib_per_second": 1085.8548960777205
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.006193713,
+          0.006147493,
+          0.006138473,
+          0.005908679,
+          0.005983612,
+          0.006224909,
+          0.006261981
+        ],
+        "median_seconds": 0.006147493,
+        "minimum_seconds": 0.005908679,
+        "maximum_seconds": 0.006261981,
+        "median_mib_per_second": 1301.3484549845155
+      },
+      "speedup_rg_over_zgrep": 1.1984552076757142
+    },
+    {
+      "encoding": "iso-2022-jp",
+      "input_bytes": 8388616,
+      "rows": 61681,
+      "corpus_sha256": "2b9397539865c7086a02b57c293f938b4d8235b96c6f67bcb91ae2a7766a490d",
+      "args": [
+        "--no-mmap",
+        "--color=never",
+        "--no-heading",
+        "--threads=1",
+        "-a",
+        "-E",
+        "iso-2022-jp",
+        "--count-matches",
+        "日本",
+        "encoded.log"
+      ],
+      "sample_orders": [
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ]
+      ],
+      "count_stdout": "61681\n",
+      "returncode": 0,
+      "verified": true,
+      "rg": {
+        "samples_seconds": [
+          0.012414425,
+          0.012359547,
+          0.012660916,
+          0.01218279,
+          0.012145818,
+          0.012819188,
+          0.012112263
+        ],
+        "median_seconds": 0.012359547,
+        "minimum_seconds": 0.012112263,
+        "maximum_seconds": 0.012819188,
+        "median_mib_per_second": 647.273531092566
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.0064347,
+          0.006628134,
+          0.006308552,
+          0.00624307,
+          0.006081838,
+          0.006890364,
+          0.00621348
+        ],
+        "median_seconds": 0.006308552,
+        "minimum_seconds": 0.006081838,
+        "maximum_seconds": 0.006890364,
+        "median_mib_per_second": 1268.1210568438732
+      },
+      "speedup_rg_over_zgrep": 1.9591733570556287
+    }
+  ],
+  "versions": {
+    "rg": "ripgrep 16.0.0 (rev 3e85c6c148)\n\nfeatures:-pcre2\nsimd(compile):+SSE2,+SSSE3,+AVX2\nsimd(runtime):+SSE2,+SSSE3,+AVX2\n\nPCRE2 is not available in this build of ripgrep.\n",
+    "zgrep": "zgrep 0.1.0 (Zig 0.16)\n"
+  },
+  "sha256_end": {
+    "rg": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+    "zgrep": "15eeb2201d1b1bd7c9df315f52cb285ca9ba15df1d728e81cf7e1ede69dec36e"
+  },
+  "binary_integrity_verified": true,
+  "finished_at_utc": "2026-12-14T16:31:58.264450Z",
+  "load_average_end": [
+    4.361328125,
+    3.72119140625,
+    3.26025390625
+  ],
+  "success": true
+}

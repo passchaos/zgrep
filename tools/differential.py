@@ -34,6 +34,82 @@ class Case:
     env: dict[str, str | None] | None = None
 
 
+# Encoding names and aliases are factual data from encoding_rs 0.8.44's
+# generated LABELS_SORTED/ENCODINGS_IN_LABEL_SORT tables. Replacement labels
+# are excluded by ripgrep's for_label_no_replacement lookup.
+ENCODING_SPECS = {
+    "big5": ("big5", "中文"), "euc-jp": ("euc_jp", "日本"),
+    "euc-kr": ("cp949", "갂한글"), "gb18030": ("gb18030", "中文😀"),
+    "gbk": ("gbk", "中文"), "ibm866": ("cp866", "Бя"),
+    "iso-2022-jp": ("iso2022_jp", "日本"),
+    "iso-8859-2": ("iso8859_2", "ĄŁ"), "iso-8859-3": ("iso8859_3", "Ħħ"),
+    "iso-8859-4": ("iso8859_4", "Āĸ"), "iso-8859-5": ("iso8859_5", "Бя"),
+    "iso-8859-6": ("iso8859_6", "الع"), "iso-8859-7": ("iso8859_7", "Ωά"),
+    "iso-8859-8": ("iso8859_8", "אב"), "iso-8859-8-i": ("iso8859_8", "אב"),
+    "iso-8859-10": ("iso8859_10", "Ŋū"), "iso-8859-13": ("iso8859_13", "ĄŪ"),
+    "iso-8859-14": ("iso8859_14", "Ŵŷ"), "iso-8859-15": ("iso8859_15", "€Œ"),
+    "iso-8859-16": ("iso8859_16", "ȘȚ"), "koi8-r": ("koi8_r", "Бя"),
+    "koi8-u": ("koi8_u", "ії"), "macintosh": ("mac_roman", "éΩ"),
+    "shift_jis": ("cp932", "日本"), "utf-16be": ("utf-16-be", "猫😀"),
+    "utf-16le": ("utf-16-le", "猫😀"), "utf-8": ("utf-8", "猫😀"),
+    "windows-1250": ("cp1250", "ĄŁ"), "windows-1251": ("cp1251", "Бя"),
+    "windows-1252": ("cp1252", "€é"), "windows-1253": ("cp1253", "€Ωά"),
+    "windows-1254": ("cp1254", "€İğ"), "windows-1255": ("cp1255", "€אב"),
+    "windows-1256": ("cp1256", "الع"), "windows-1257": ("cp1257", "€ĄŪ"),
+    "windows-1258": ("cp1258", "Đơ"), "windows-874": ("cp874", "€ไทย"),
+    "x-mac-cyrillic": ("mac_cyrillic", "Бя"),
+    "x-user-defined": (None, "\uf780\uf7ff"),
+}
+
+ENCODING_LABELS = {
+    "big5": "big5 csbig5 cn-big5 x-x-big5 big5-hkscs",
+    "euc-jp": "euc-jp x-euc-jp cseucpkdfmtjapanese",
+    "euc-kr": "korean euc-kr ksc5601 cseuckr ksc_5601 iso-ir-149 windows-949 csksc56011987 ks_c_5601-1987 ks_c_5601-1989",
+    "gb18030": "gb18030", "gbk": "gbk x-gbk gb2312 gb_2312 chinese csgb2312 iso-ir-58 gb_2312-80 csiso58gb231280",
+    "ibm866": "866 cp866 ibm866 csibm866", "iso-2022-jp": "iso-2022-jp csiso2022jp",
+    "iso-8859-10": "l6 latin6 iso885910 iso8859-10 iso-ir-157 iso-8859-10 csisolatin6",
+    "iso-8859-13": "iso885913 iso8859-13 iso-8859-13", "iso-8859-14": "iso885914 iso8859-14 iso-8859-14",
+    "iso-8859-15": "l9 iso885915 iso8859-15 iso-8859-15 iso_8859-15 csisolatin9", "iso-8859-16": "iso-8859-16",
+    "iso-8859-2": "l2 latin2 iso88592 iso8859-2 iso-ir-101 iso-8859-2 iso_8859-2 csisolatin2 iso_8859-2:1987",
+    "iso-8859-3": "l3 latin3 iso88593 iso8859-3 iso-8859-3 iso_8859-3 iso-ir-109 csisolatin3 iso_8859-3:1988",
+    "iso-8859-4": "l4 latin4 iso88594 iso8859-4 iso-ir-110 iso-8859-4 iso_8859-4 csisolatin4 iso_8859-4:1988",
+    "iso-8859-5": "iso88595 cyrillic iso8859-5 iso-ir-144 iso-8859-5 iso_8859-5 iso_8859-5:1988 csisolatincyrillic",
+    "iso-8859-6": "arabic ecma-114 iso88596 asmo-708 iso8859-6 iso-8859-6 iso_8859-6 iso-ir-127 csiso88596e csiso88596i iso-8859-6-e iso-8859-6-i iso_8859-6:1987 csisolatinarabic",
+    "iso-8859-7": "greek greek8 iso88597 ecma-118 elot_928 iso8859-7 iso-ir-126 iso-8859-7 iso_8859-7 sun_eu_greek iso_8859-7:1987 csisolatingreek",
+    "iso-8859-8": "visual hebrew iso88598 iso8859-8 iso-8859-8 iso_8859-8 iso-ir-138 csiso88598e iso-8859-8-e iso_8859-8:1988 csisolatinhebrew",
+    "iso-8859-8-i": "logical csiso88598i iso-8859-8-i", "koi8-r": "koi koi8 koi8-r koi8_r cskoi8r", "koi8-u": "koi8-u koi8-ru",
+    "macintosh": "mac macintosh csmacintosh x-mac-roman", "shift_jis": "sjis ms932 x-sjis ms_kanji shift-jis shift_jis csshiftjis windows-31j",
+    "utf-16be": "utf-16be unicodefffe", "utf-16le": "ucs-2 utf-16 unicode utf-16le csunicode unicodefeff iso-10646-ucs-2",
+    "utf-8": "utf8 utf-8 unicode20utf8 unicode11utf8 x-unicode20utf8 unicode-1-1-utf-8",
+    "windows-1250": "cp1250 x-cp1250 windows-1250", "windows-1251": "cp1251 x-cp1251 windows-1251",
+    "windows-1252": "l1 cp819 ascii latin1 cp1252 ibm819 iso88591 x-cp1252 us-ascii iso8859-1 iso-ir-100 iso-8859-1 iso_8859-1 csisolatin1 windows-1252 ansi_x3.4-1968 iso_8859-1:1987",
+    "windows-1253": "cp1253 x-cp1253 windows-1253",
+    "windows-1254": "l5 cp1254 latin5 x-cp1254 iso88599 iso8859-9 iso-ir-148 iso-8859-9 iso_8859-9 csisolatin5 windows-1254 iso_8859-9:1989",
+    "windows-1255": "cp1255 x-cp1255 windows-1255", "windows-1256": "cp1256 x-cp1256 windows-1256",
+    "windows-1257": "cp1257 x-cp1257 windows-1257", "windows-1258": "cp1258 x-cp1258 windows-1258",
+    "windows-874": "tis-620 dos-874 iso885911 iso8859-11 iso-8859-11 windows-874",
+    "x-mac-cyrillic": "x-mac-cyrillic x-mac-ukrainian", "x-user-defined": "x-user-defined",
+}
+
+REPLACEMENT_LABELS = ("hz-gb-2312", "iso-2022-cn", "iso-2022-kr", "csiso2022kr", "replacement", "iso-2022-cn-ext")
+
+
+def encode_fixture(encoding: str, text: str) -> bytes:
+    codec = ENCODING_SPECS[encoding][0]
+    if codec is not None:
+        return text.encode(codec)
+    output = bytearray()
+    for char in text:
+        codepoint = ord(char)
+        if codepoint < 128:
+            output.append(codepoint)
+        elif 0xf780 <= codepoint <= 0xf7ff:
+            output.append(codepoint - 0xf700)
+        else:
+            raise ValueError(f"character is not representable in x-user-defined: {char!r}")
+    return bytes(output)
+
+
 def executable(value: str) -> str:
     found = shutil.which(value)
     if found:
@@ -690,6 +766,200 @@ def filter_cases(root: Path) -> list[Case]:
     return cases
 
 
+def encoding_cases(root: Path) -> list[Case]:
+    """All selectable WHATWG families and labels use non-ASCII known text."""
+    malformed = {
+        "utf-8": b"\xff\xc0\xaf\xe1\x80A\xf0\x9f alpha\n",
+        "utf-16le": b"\x00\xd8A\x00\n\x00\x00\xdcB",
+        "utf-16be": b"\xd8\x00\x00A\x00\n\xdc\x00B",
+        "big5": b"\x81 \xa4 \xa4\xff\xff alpha\n",
+        "euc-jp": b"\x8f\xa1 \x8e \xa1\x7f\xff alpha\n",
+        "euc-kr": b"\x81 \xb0\x7f\xff alpha\n",
+        "gbk": b"\x81\x30 \x81\x30\x81 \xff alpha\n",
+        "gb18030": b"\x81\x30 \x81\x30\x81 \xff alpha\n",
+        "shift_jis": b"\x81 \x82\x7f\xff alpha\n",
+        "iso-2022-jp": b"\x1b$(\x1b$B\x21 \x1b(B alpha\n",
+    }
+    paths = {}
+    cases = []
+
+    def add(name: str, *args: str, input_data: bytes | None = None) -> None:
+        cases.append(Case(f"encoding-{name}", tuple(args), input=input_data))
+
+    for encoding, (_, sample) in ENCODING_SPECS.items():
+        known = encode_fixture(encoding, f"head\n{sample} alpha\n{sample} omega\n")
+        edge = encode_fixture(encoding, "head\n") + malformed.get(encoding, bytes(range(128, 256)) + b" alpha\n")
+        path, edge_path = f"encoding/{encoding}/known.dat", f"encoding/{encoding}/edge.dat"
+        write(root, path, known)
+        write(root, edge_path, edge)
+        paths[encoding] = path
+        options = ("-a", "-E", encoding, "-F", "-n", "-b", "--column")
+        add(f"canonical-{encoding}-file", "--no-mmap", *options, sample, path)
+        add(f"canonical-{encoding}-stdin", "--no-mmap", *options, sample, "-", input_data=known)
+        add(f"canonical-{encoding}-mmap", "--mmap", *options, sample, path)
+        add(f"canonical-{encoding}-multiline", "-U", *options, f"{sample} alpha\n{sample} omega", path)
+        add(f"column-{encoding}", "--no-mmap", *options, "-o", "alpha", path)
+        add(f"edge-{encoding}-file", "--no-mmap", "-a", "-E", encoding, "-n", "-b", "--column", "", edge_path)
+        add(f"edge-{encoding}-stdin", "--no-mmap", "-a", "-E", encoding, "-n", "-b", "--column", "", "-", input_data=edge)
+        add(f"trim-case-{encoding}", "-a", "--encoding", f"\t {encoding.upper()} \r\n", "-F", "-c", sample, path)
+        for label in ENCODING_LABELS[encoding].split():
+            add(f"label-{label}", "-a", "--encoding", label, "-F", "-c", sample, path)
+
+    # Each representative crosses output modes and resets decoding per subject.
+    representatives = ("utf-8", "utf-16le", "windows-1252", "big5", "euc-kr", "gb18030", "shift_jis", "iso-2022-jp")
+    for encoding in representatives:
+        sample = ENCODING_SPECS[encoding][1]
+        other = f"encoding/{encoding}/other.dat"
+        write(root, other, encode_fixture(encoding, f"{sample} alpha"))
+        for name, flags in (("count", ("-c",)), ("occurrences", ("--count-matches",)),
+                            ("quiet", ("-q",)), ("max", ("-m", "1", "-c")),
+                            ("context", ("-C", "1", "-n", "-b", "--column"))):
+            add(f"mode-{encoding}-{name}", "--no-mmap", "-a", "-E", encoding, "-F", *flags, sample, paths[encoding])
+        add(f"multipath-{encoding}", "-a", "-E", encoding, "-F", "-n", "-b", "--column", sample, paths[encoding], other)
+
+    # A UTF-8 source BOM is stripped before explicit legacy decoding; UTF-16
+    # BOMs override the requested encoding. Source stripping and decoder BOM
+    # stripping are separate, which matters for repeated BOMs.
+    u8, le, be = b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"
+    bom_inputs = {
+        "utf8-single": u8 + "猫 alpha\n".encode(),
+        "utf8-double": u8 * 2 + "猫 alpha\n".encode(),
+        "utf8-triple": u8 * 3 + "猫 alpha\n".encode(),
+        "utf8-invalid": u8 + b"\xffalpha\n",
+        "utf16le-single": le + "猫 alpha\n".encode("utf-16-le"),
+        "utf16le-double": le * 2 + "猫 alpha\n".encode("utf-16-le"),
+        "utf16le-triple": le * 3 + "猫 alpha\n".encode("utf-16-le"),
+        "utf16le-opposite": le + be + "猫 alpha\n".encode("utf-16-le"),
+        "utf16be-double": be * 2 + "猫 alpha\n".encode("utf-16-be"),
+        "utf16be-opposite": be + le + "猫 alpha\n".encode("utf-16-be"),
+    }
+    for name, data in bom_inputs.items():
+        path = f"encoding/bom/{name}.dat"
+        write(root, path, data)
+        for label in ("auto", "none", "utf-8", "windows-1252", "utf-16le", "utf-16be"):
+            add(f"bom-{name}-{label}", "--no-mmap", "-a", "-E", label, "-n", "-b", "--column", "", path)
+        add(f"bom-{name}-no-encoding", "-a", "--no-encoding", "-n", "-b", "--column", "", path)
+        for label in ("auto", "windows-1252"):
+            add(f"bom-{name}-{label}-stdin", "--no-mmap", "-a", "-E", label, "-n", "-b", "--column", "", "-", input_data=data)
+    add("no-encoding-after-none", "--no-mmap", "-a", "-E", "none", "--no-encoding", "-n", "-b", "--column", "", "encoding/bom/utf16le-single.dat")
+    add("none-after-no-encoding", "--no-mmap", "-a", "--no-encoding", "-E", "none", "-n", "-b", "--column", "", "encoding/bom/utf8-single.dat")
+    add("bom-utf16le-overrides-stateful", "--no-mmap", "-a", "-E", "iso-2022-jp", "-n", "-b", "--column", "", "encoding/bom/utf16le-single.dat")
+    add("bom-utf16be-overrides-cjk", "--no-mmap", "-a", "-E", "gb18030", "-n", "-b", "--column", "", "encoding/bom/utf16be-double.dat")
+
+    # PossibleBom encoding recognition needs three bytes, but source BOM
+    # stripping independently removes a two-byte UTF-16 marker at EOF.
+    short_inputs = {"empty": b"", "ff": b"\xff", "fe": b"\xfe", "ef": b"\xef",
+                    "efbb": b"\xef\xbb", "fffe": b"\xff\xfe", "feff": b"\xfe\xff", "utf8-bom": b"\xef\xbb\xbf"}
+    for name, data in short_inputs.items():
+        path = f"encoding/short/{name}.dat"
+        write(root, path, data)
+        for label in ("auto", "none", "utf-8", "windows-1252", "utf-16le", "utf-16be"):
+            options = ("-a", "-E", label, "-n", "-b", "--column", "")
+            add(f"short-{name}-{label}-file", "--no-mmap", *options, path)
+            add(f"short-{name}-{label}-stdin", "--no-mmap", *options, "-", input_data=data)
+            add(f"short-{name}-{label}-count", "--no-mmap", "-a", "-E", label, "-c", "", path)
+            if name in ("efbb", "fffe", "feff", "utf8-bom"):
+                add(f"short-{name}-{label}-mmap", "--mmap", *options, path)
+                add(f"short-{name}-{label}-multiline", "-U", *options, path)
+
+    curated = [
+        ("big5-double-scalars", "big5", bytes.fromhex("8862 8864 88a3 88a5")),
+        ("shift-jis-private-invalid", "shift_jis", bytes.fromhex("80 a0 fd fe ff")),
+        ("shift-jis-reconsume", "shift_jis", bytes.fromhex("81 20 82 7f ff")),
+        ("gbk-four-byte", "gbk", bytes.fromhex("81308130")),
+        ("gb18030-four-byte", "gb18030", bytes.fromhex("81308130")),
+        ("gb18030-two-byte-eof", "gb18030", bytes.fromhex("8130")),
+        ("gb18030-three-byte-eof", "gb18030", bytes.fromhex("813081")),
+        ("gb18030-reconsume", "gb18030", bytes.fromhex("813020")),
+        ("gb18030-invalid-pointer", "gb18030", bytes.fromhex("8431a530 fe39fe39")),
+        ("gb18030-max-scalar", "gb18030", chr(0x10ffff).encode("gb18030")),
+        ("gbk-2022-points", "gbk", bytes.fromhex("a6d9 a6da a6db fe59 fe61")),
+        ("euc-jp-reconsume-space", "euc-jp", bytes.fromhex("8fa120")),
+        ("euc-jp-reconsume-high", "euc-jp", bytes.fromhex("8fa180")),
+        ("euc-kr-reconsume", "euc-kr", bytes.fromhex("8180 8140 81ff")),
+        ("euc-kr-extended", "euc-kr", bytes.fromhex("8141")),
+        ("iso2022-consecutive-escapes", "iso-2022-jp", bytes.fromhex("1b2842 1b2842 41")),
+        ("iso2022-jis-newline", "iso-2022-jp", bytes.fromhex("1b2442 0a")),
+        ("iso2022-escape-eof", "iso-2022-jp", bytes.fromhex("1b28")),
+        ("iso2022-lead-escape", "iso-2022-jp", bytes.fromhex("1b2442 21 1b2842 41")),
+        ("iso2022-lead-newline", "iso-2022-jp", bytes.fromhex("1b2442 21 0a 41")),
+        ("utf8-prefix-reconsume", "utf-8", bytes.fromhex("e18041")),
+        ("utf8-truncated", "utf-8", bytes.fromhex("f09f98")),
+        ("utf8-invalid-starts", "utf-8", bytes.fromhex("0001 c080 41 c1bf 42 f5808080 43 feff")),
+        ("utf8-scalar-boundaries", "utf-8", bytes.fromhex("e080af 41 eda080 42 f4908080 43 f48fbfbf")),
+        ("utf16le-high-eof", "utf-16le", bytes.fromhex("00d8")),
+        ("utf16be-low-eof", "utf-16be", bytes.fromhex("dc00")),
+        ("utf16le-high-odd-eof", "utf-16le", bytes.fromhex("00d8 41")),
+        ("utf16be-high-odd-eof", "utf-16be", bytes.fromhex("d800 41")),
+        ("utf16le-low-odd-eof", "utf-16le", bytes.fromhex("00dc 41")),
+        ("utf16be-low-odd-eof", "utf-16be", bytes.fromhex("dc00 41")),
+    ]
+    for name, encoding, body in curated:
+        data = encode_fixture(encoding, "head\n") + body
+        path = f"encoding/curated/{name}.dat"
+        write(root, path, data)
+        options = ("--no-mmap", "-a", "-E", encoding, "-n", "-b", "--column", "")
+        add(f"curated-{name}-file", *options, path)
+        add(f"curated-{name}-stdin", *options, "-", input_data=data)
+
+    # Real decoder carry across a 64 KiB read boundary, including ISO-2022-JP
+    # escape bytes and a UTF-16 surrogate pair. No BOM masks the chosen label.
+    for encoding in ("utf-8", "utf-16le", "utf-16be", "big5", "euc-jp", "euc-kr", "gbk", "gb18030", "shift_jis", "iso-2022-jp"):
+        sample = ENCODING_SPECS[encoding][1]
+        prefix = encode_fixture(encoding, "x" * 32766) if encoding.startswith("utf-16") else b"x" * 65535
+        data = prefix + encode_fixture(encoding, f"{sample} alpha\n")
+        path = f"encoding/boundary/{encoding}.dat"
+        write(root, path, data)
+        options = ("--no-mmap", "-a", "-E", encoding, "-F", "-o", "-n", "-b", "--column", sample)
+        add(f"boundary-{encoding}-file", *options, path)
+        add(f"boundary-{encoding}-stdin", *options, "-", input_data=data)
+
+    raw = b"head\n\xff\xc0\xafalpha\n"
+    write(root, "encoding/raw-invalid.dat", raw)
+    for label in ("auto", "none", "utf-8"):
+        add(f"raw-invalid-{label}", "-a", "-E", label, "alpha", "encoding/raw-invalid.dat")
+    add("no-encoding-reverts-auto", "-a", "-E", "windows-1252", "--no-encoding", "alpha", "encoding/raw-invalid.dat")
+    add("last-encoding-wins", "-a", "-E", "utf-8", "-E", "windows-1252", "alpha", "encoding/raw-invalid.dat")
+    for endian, marker in (("le", b"\xff\xfe\0\0"), ("be", b"\0\0\xfe\xff")):
+        path = f"encoding/utf32-{endian}.dat"
+        write(root, path, marker + "alpha\n".encode(f"utf-32-{endian}"))
+        for label in ("auto", "none"):
+            add(f"utf32-{endian}-{label}", "-a", "-E", label, "", path)
+    for label in REPLACEMENT_LABELS:
+        add(f"replacement-label-{label}", "--encoding", label, "alpha", paths["utf-8"])
+    invalid = ("", "AUTO", "NONE", " auto ", " none ", "utf_8", "utf--8", "windows1252", "cp-1252", "latin-1",
+               "utf-32", "utf-32le", "utf-32be", "ucs-4", "utf-7", "cesu-8", "modified-utf-8",
+               "unicode-2-0-utf-8", "iso8859_1", "\vutf-8", "utf-8\v", "\u00a0utf-8\u00a0", "\ufeffutf-8", "UTF‐8", "\t\r\n\f ")
+    for index, label in enumerate(invalid):
+        add(f"invalid-label-{index:02d}", "--encoding", label, "alpha", paths["utf-8"])
+
+    # Decoder input reads, raw passthrough peeking and expanded UTF-8 output
+    # produce different binary-observation batches. Keep these cases on files.
+    for offset in (8000, 8194, 8195, 10000, 30000):
+        prefix = b"hit-before\n"
+        filler = (b"x\n" * offset)[:offset - len(prefix) - 3]
+        path = f"encoding/binary/ascii-{offset}.dat"
+        write(root, path, prefix + filler + b"non\0tail\nhit-after\n")
+        for label in ("auto", "none", "utf-8", "windows-1252"):
+            add(f"binary-ascii-{offset}-{label}", "--no-mmap", "--binary", "-E", label, "hit", path)
+        if offset == 10000:
+            for label in ("auto", "utf-8", "windows-1252"):
+                add(f"binary-count-{label}", "--no-mmap", "--binary", "-E", label, "-c", "hit", path)
+    short_prefix, offset = b"H\n", 10003
+    path = "encoding/binary/short-prefix.dat"
+    write(root, path, short_prefix + (b"x\n" * offset)[:offset - len(short_prefix) - 3] + b"non\0tail\nhit-after\n")
+    for label in ("auto", "none", "utf-8", "windows-1252"):
+        add(f"binary-short-prefix-{label}", "--no-mmap", "--binary", "-E", label, "-e", "H", "-e", "hit", path)
+    for offset in (8000, 10000):
+        prefix = b"hit-before\n"
+        filler = (b"\x80\n" * offset)[:offset - len(prefix) - 3]
+        path = f"encoding/binary/expanded-{offset}.dat"
+        write(root, path, prefix + filler + b"non\0tail\nhit-after\n")
+        for label in ("auto", "none", "utf-8", "windows-1252"):
+            add(f"binary-expanded-{offset}-{label}", "--no-mmap", "--binary", "-E", label, "hit", path)
+    return cases
+
+
 def randomized_cases(root: Path, seed: int, count: int) -> list[Case]:
     rng = random.Random(seed)
     words = ["alpha", "ALPHA", "Alpha", "beta", "needle", "NEEDLE", "omega",
@@ -799,7 +1069,7 @@ def main() -> int:
     if args.random_cases < 0 or args.timeout <= 0:
         parser.error("--random-cases must be nonnegative and --timeout must be positive")
     started = time.perf_counter()
-    report = {"schema_version": 1, "suite_version": 6, "kind": "zgrep-ripgrep-differential",
+    report = {"schema_version": 1, "suite_version": 7, "kind": "zgrep-ripgrep-differential",
               "started_at_utc": utc_now()}
     try:
         zgrep, rg = executable(args.zgrep), executable(args.rg)
@@ -816,7 +1086,7 @@ def main() -> int:
                 versions[name] = {"returncode": version["returncode"],
                                   "stdout": version["stdout"].decode("utf-8", errors="backslashreplace"),
                                   "stderr": version["stderr"].decode("utf-8", errors="backslashreplace")}
-            cases = (deterministic_cases(root) + stream_cases(root) + binary_cases(root) + filter_cases(root)
+            cases = (deterministic_cases(root) + stream_cases(root) + binary_cases(root) + filter_cases(root) + encoding_cases(root)
                      + randomized_cases(root, args.seed, args.random_cases))
             if args.case:
                 cases = [case for case in cases if any(text in case.name for text in args.case)]
@@ -855,6 +1125,7 @@ def main() -> int:
                                   "stream": sum(c.name.startswith("stream-") for c in cases),
                                   "binary": sum(c.name.startswith("binary-") for c in cases),
                                   "filters": sum(c.name.startswith("filters-") for c in cases),
+                                  "encoding": sum(c.name.startswith("encoding-") for c in cases),
                                   "randomized": sum(c.category == "randomized" for c in cases),
                                   "seconds": time.perf_counter() - started},
                       "failures": failures, "cases": results})

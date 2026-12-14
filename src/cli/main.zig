@@ -27,7 +27,7 @@ fn run(init: std.process.Init) !u8 {
     var output = std.Io.File.stdout().writerStreaming(init.io, &output_buffer);
     const writer = &output.interface;
     if (options.help) {
-        try writer.writeAll("Usage: zgrep [OPTIONS] PATTERN [PATH ...]\n\n-F fixed strings, -i ignore case, -S smart case, -w words, -x whole lines\n-n line numbers, -b byte offsets, --column, -o only matches\n-c count lines, --count-matches, -q quiet, -l files with matches\n-A/-B/-C NUM context, -m NUM max count, -v invert\n-e PATTERN, -f FILE, -g GLOB, --hidden, --no-ignore, --files\n-a search binary as text, --crlf, --null-data, -U multiline\n");
+        try writer.writeAll("Usage: zgrep [OPTIONS] PATTERN [PATH ...]\n\n-F fixed strings, -i ignore case, -S smart case, -w words, -x whole lines\n-n line numbers, -b byte offsets, --column, -o only matches\n-c count lines, --count-matches, -q quiet, -l files with matches\n-A/-B/-C NUM context, -m NUM max count, -v invert\n-e PATTERN, -f FILE, -g GLOB, --hidden, --no-ignore, --files\n-t TYPE, -T TYPE, --type-add DEF, --type-clear TYPE, --type-list\n--ignore-file FILE, --no-ignore-vcs, --no-ignore-parent, --iglob GLOB\n-E ENCODING (auto/none or a WHATWG label), --no-encoding resets auto\n-a search binary as text, --crlf, --null-data, -U multiline\n");
         try writer.flush();
         return 0;
     }
@@ -111,6 +111,8 @@ fn run(init: std.process.Init) !u8 {
     }
     var matcher = try zgrep.Matcher.init(init.gpa, options.patterns.items, options.match);
     defer matcher.deinit();
+    var workspace = zgrep.SearchWorkspace.init(init.gpa);
+    defer workspace.deinit();
     var any_match = false;
     var previous_output = false;
     for (files.paths.items) |path| {
@@ -135,12 +137,12 @@ fn run(init: std.process.Init) !u8 {
                 continue;
             };
             defer input.deinit(init.gpa);
-            var decoded = try zgrep.encoding.decode(init.gpa, input.bytes);
+            var decoded = try zgrep.encoding.decodeWithOptions(init.gpa, input.bytes, .{ .encoding = search_options.encoding, .bom_sniffing = search_options.bom_sniffing });
             defer decoded.deinit(init.gpa);
             printer.input = decoded.bytes;
-            stats = try searcher.searchSlice(&matcher, decoded.bytes, sink);
+            stats = try searcher.searchDecodedSlice(&matcher, decoded.bytes, sink);
         } else {
-            stats = searcher.searchPath(init.io, &matcher, path, input_options, sink) catch |err| {
+            stats = searcher.searchPathWithWorkspace(init.io, &matcher, path, input_options, &workspace, sink) catch |err| {
                 any_error = true;
                 if (!options.no_messages) try diagnostic(init.io, path, err);
                 continue;

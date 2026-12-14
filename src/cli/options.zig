@@ -2,6 +2,21 @@ const std = @import("std");
 const zgrep = @import("zgrep");
 pub const TypeChange = union(enum) { add: []const u8, clear: []const u8, select: []const u8, negate: []const u8 };
 
+fn selectEncoding(options: *zgrep.SearchOptions, label: []const u8) !void {
+    // These CLI modes are exact lowercase keywords. Named encodings use the
+    // WHATWG registry's independent ASCII trimming and case folding.
+    if (std.mem.eql(u8, label, "auto")) {
+        options.encoding = null;
+        options.bom_sniffing = true;
+    } else if (std.mem.eql(u8, label, "none")) {
+        options.encoding = null;
+        options.bom_sniffing = false;
+    } else {
+        options.encoding = try zgrep.Encoding.forLabel(label);
+        options.bom_sniffing = true;
+    }
+}
+
 pub const Options = struct {
     allocator: std.mem.Allocator,
     patterns: std.ArrayList([]const u8) = .empty,
@@ -60,6 +75,14 @@ pub const Options = struct {
                 const split = std.mem.indexOfScalar(u8, arg, '=');
                 const name = arg[2..(split orelse arg.len)];
                 const inline_value = if (split) |i| arg[i + 1 ..] else null;
+                if (std.mem.eql(u8, name, "encoding")) {
+                    try selectEncoding(&self.search, try value(args, inline_value));
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-encoding")) {
+                    try selectEncoding(&self.search, "auto");
+                    continue;
+                }
                 if (std.mem.eql(u8, name, "ignore-file")) {
                     try self.ignore_files.append(self.allocator, try value(args, inline_value));
                     continue;
@@ -265,7 +288,7 @@ pub const Options = struct {
                             self.search.multiline = true;
                             self.match.multiline = true;
                         },
-                        'e', 'f', 'g', 't', 'T', 'A', 'B', 'C', 'm', 'j' => |flag| {
+                        'e', 'f', 'g', 't', 'T', 'E', 'A', 'B', 'C', 'm', 'j' => |flag| {
                             const v = try value(args, if (i + 1 < arg.len) arg[i + 1 ..] else null);
                             switch (flag) {
                                 'e' => {
@@ -279,6 +302,7 @@ pub const Options = struct {
                                 'g' => try self.globs.append(self.allocator, v),
                                 't' => try self.type_changes.append(self.allocator, .{ .select = v }),
                                 'T' => try self.type_changes.append(self.allocator, .{ .negate = v }),
+                                'E' => try selectEncoding(&self.search, v),
                                 'A' => self.search.after_context = try number(v),
                                 'B' => self.search.before_context = try number(v),
                                 'C' => {

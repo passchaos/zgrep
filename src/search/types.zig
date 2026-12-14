@@ -14,6 +14,8 @@ pub const Options = struct {
     count_matches: bool = false,
     line_number: bool = true,
     multiline: bool = false,
+    encoding: ?@import("../encoding/labels.zig").Encoding = null,
+    bom_sniffing: bool = true,
 };
 
 pub const Event = struct {

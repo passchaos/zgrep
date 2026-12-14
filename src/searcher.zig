@@ -11,6 +11,7 @@ pub const Event = types.Event;
 pub const Sink = types.Sink;
 pub const Stats = types.Stats;
 const State = @import("search/state.zig").State;
+pub const Workspace = @import("search/workspace.zig").Workspace;
 test {
     _ = @import("search/stream_tests.zig");
 }
@@ -33,6 +34,14 @@ pub const Searcher = struct {
 
     /// Open and decode a file (or '-' for stdin), then report borrowed events.
     pub fn searchPath(self: Searcher, io: std.Io, matcher: *Matcher, path: []const u8, input_options: @import("input.zig").Options, sink: ?Sink) !Stats {
+        return self.searchPathWithStorage(io, matcher, path, input_options, null, sink);
+    }
+
+    pub fn searchPathWithWorkspace(self: Searcher, io: std.Io, matcher: *Matcher, path: []const u8, input_options: @import("input.zig").Options, workspace: *Workspace, sink: ?Sink) !Stats {
+        return self.searchPathWithStorage(io, matcher, path, input_options, workspace, sink);
+    }
+
+    fn searchPathWithStorage(self: Searcher, io: std.Io, matcher: *Matcher, path: []const u8, input_options: @import("input.zig").Options, workspace: ?*Workspace, sink: ?Sink) !Stats {
         const stdin = std.mem.eql(u8, path, "-");
         const file = if (stdin) std.Io.File.stdin() else try std.Io.Dir.cwd().openFile(io, path, .{});
         defer if (!stdin) file.close(io);
@@ -40,39 +49,59 @@ pub const Searcher = struct {
             if (try @import("input.zig").Input.mapFile(io, file, input_options)) |mapped| {
                 var input = mapped;
                 defer input.deinit(self.allocator);
-                // UTF-16 decoding allocates a whole output buffer on slices;
-                // keep normal UTF-16 file searches incremental instead.
-                const utf16 = std.mem.startsWith(u8, input.bytes, "\xff\xfe") or std.mem.startsWith(u8, input.bytes, "\xfe\xff");
-                if (self.options.multiline or !utf16) {
-                    var decoded = try @import("encoding.zig").decode(self.allocator, input.bytes);
-                    defer decoded.deinit(self.allocator);
-                    return self.searchSlice(matcher, decoded.bytes, sink);
+                // Encoded mapped input is logically a reader, including UTF-8
+                // BOM passthrough. This preserves per-fill binary observation.
+                const bom = std.mem.startsWith(u8, input.bytes, "\xff\xfe") or std.mem.startsWith(u8, input.bytes, "\xfe\xff") or std.mem.startsWith(u8, input.bytes, "\xef\xbb\xbf");
+                if (self.options.encoding == null and !(self.options.bom_sniffing and bom)) {
+                    return self.searchSlice(matcher, input.bytes, sink);
                 }
+                var reader = std.Io.Reader.fixed(input.bytes);
+                return self.searchReaderWithStorage(matcher, &reader, .{ .buffer_size = input_options.buffer_size, .max_bytes = input_options.max_bytes, .max_line_bytes = input_options.max_line_bytes }, workspace, sink);
             }
         }
         var buffer: [64 * 1024]u8 = undefined;
         var reader = file.readerStreaming(io, &buffer);
-        return self.searchReader(matcher, &reader.interface, .{ .buffer_size = input_options.buffer_size, .max_bytes = input_options.max_bytes, .max_line_bytes = input_options.max_line_bytes }, sink);
+        return self.searchReaderWithStorage(matcher, &reader.interface, .{ .buffer_size = input_options.buffer_size, .max_bytes = input_options.max_bytes, .max_line_bytes = input_options.max_line_bytes }, workspace, sink);
     }
 
     /// Incremental decoding and line search. Memory grows with one long line
     /// and before-context, rather than with total input length. Multiline
     /// matching needs the complete input, subject to max_bytes.
     pub fn searchReader(self: Searcher, matcher: *Matcher, reader: *std.Io.Reader, reader_options: ReaderOptions, sink: ?Sink) !Stats {
+        return self.searchReaderWithStorage(matcher, reader, reader_options, null, sink);
+    }
+
+    pub fn searchReaderWithWorkspace(self: Searcher, matcher: *Matcher, reader: *std.Io.Reader, reader_options: ReaderOptions, workspace: *Workspace, sink: ?Sink) !Stats {
+        return self.searchReaderWithStorage(matcher, reader, reader_options, workspace, sink);
+    }
+
+    fn searchReaderWithStorage(self: Searcher, matcher: *Matcher, reader: *std.Io.Reader, reader_options: ReaderOptions, workspace: ?*Workspace, sink: ?Sink) !Stats {
         if (self.options.max_count == 0) return .{};
         if (self.options.multiline) {
             const bytes = try reader.allocRemaining(self.allocator, reader_options.max_bytes);
             defer self.allocator.free(bytes);
-            var decoded = try @import("encoding.zig").decode(self.allocator, bytes);
+            var decoded = try @import("encoding.zig").decodeWithOptions(self.allocator, bytes, .{ .encoding = self.options.encoding, .bom_sniffing = self.options.bom_sniffing });
             defer decoded.deinit(self.allocator);
-            return self.searchSlice(matcher, decoded.bytes, sink);
+            return self.searchDecodedSlice(matcher, decoded.bytes, sink);
         }
-        return @import("search/stream.zig").run(self.allocator, self.options, matcher, reader, reader_options, sink);
+        return @import("search/stream.zig").runWithWorkspace(self.allocator, self.options, matcher, reader, reader_options, workspace, sink);
     }
 
     /// Search borrowed bytes. Binary detection checks the first 64 KiB and
-    /// subsequent matched/context lines; convert leaves slice bytes untouched.
+    /// subsequent matched/context lines on raw slices. Configured decoding or
+    /// detected BOMs use the reader path before matching.
     pub fn searchSlice(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
+        const bom = std.mem.startsWith(u8, input, "\xff\xfe") or std.mem.startsWith(u8, input, "\xfe\xff") or std.mem.startsWith(u8, input, "\xef\xbb\xbf");
+        if (self.options.encoding != null or (self.options.bom_sniffing and bom)) {
+            var reader = std.Io.Reader.fixed(input);
+            return self.searchReader(matcher, &reader, .{}, sink);
+        }
+        return self.searchDecodedSlice(matcher, input, sink);
+    }
+
+    /// Search bytes already decoded by the caller. This does not apply
+    /// encoding/BOM configuration again. Event offsets are UTF-8 byte offsets.
+    pub fn searchDecodedSlice(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
         if (self.options.max_count == 0 or input.len == 0) return .{};
         if (self.options.binary == .text) return self.searchSliceCore(matcher, input, sink);
         var detector = BinarySink{ .options = self.options, .sink = sink };

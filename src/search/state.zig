@@ -28,7 +28,7 @@ pub const State = struct {
     done: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, options: types.Options, sink: ?types.Sink, copy_history: bool) !State {
-        const history = try allocator.alloc(Line, if (sink == null) 0 else options.before_context);
+        const history = try allocator.alloc(Line, options.before_context);
         @memset(history, .{});
         return .{ .allocator = allocator, .options = options, .sink = sink, .history = history, .copy_history = copy_history, .done = options.max_count == 0 };
     }
@@ -37,6 +37,12 @@ pub const State = struct {
         for (self.history) |*line| line.storage.deinit(self.allocator);
         self.allocator.free(self.history);
         self.* = undefined;
+    }
+
+    pub fn bufferedContextBytes(self: *const State) usize {
+        var bytes: usize = 0;
+        for (self.history[0..self.history_count]) |line| bytes +|= line.bytes.len;
+        return bytes;
     }
 
     /// Process a complete line or the final unterminated line. Borrowed bytes

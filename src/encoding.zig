@@ -2,17 +2,22 @@
 //! UTF-16 input is converted to owned UTF-8 with replacement for malformed data.
 const std = @import("std");
 const utf16 = @import("icuz").utf16;
+pub const Encoding = @import("encoding/labels.zig").Encoding;
+pub const Options = @import("encoding/types.zig").Options;
+pub const Decoded = @import("encoding/types.zig").Decoded;
 
-pub const Decoded = struct {
-    bytes: []const u8,
-    owned: ?[]u8 = null,
-
-    /// Free converted storage, if any, and leave an empty borrowed result.
-    pub fn deinit(self: *Decoded, allocator: std.mem.Allocator) void {
-        if (self.owned) |bytes| allocator.free(bytes);
-        self.* = .{ .bytes = "" };
+/// Explicit encoding uses the same incremental engine as readers. Disabled
+/// sniffing with no encoding leaves the original bytes and BOM untouched.
+pub fn decodeWithOptions(allocator: std.mem.Allocator, input: []const u8, options: Options) !Decoded {
+    if (options.encoding == null) {
+        if (options.bom_sniffing) return decode(allocator, input);
+        return .{ .bytes = input };
     }
-};
+    var decoder = @import("stream_decoder.zig").Decoder.initWithOptions(allocator, options);
+    defer decoder.deinit();
+    _ = try decoder.feed(input, true);
+    return decoder.takeResult();
+}
 
 /// Strip a UTF-8 BOM or decode a UTF-16 LE/BE BOM. Other input is returned
 /// unchanged, including invalid UTF-8. Borrowed results live as long as input.

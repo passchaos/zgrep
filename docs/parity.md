@@ -13,10 +13,10 @@ and makes the script exit with `2`, even if the search outputs agreed.
 
 ## Targeted command surface
 
-The table describes behavior exercised by the differential suite. The final
-suite 6 report passes all 611 cases against ripgrep 16.0.0, covering existing
-search/stream/binary cases plus directory filtering and environment isolation.
-This establishes agreement for the recorded cases and reference version.
+The table describes behavior exercised by the differential suite. The saved
+suite 7 report passes all 1634 cases against ripgrep 16.0.0, including the 611
+earlier cases, named encodings, decoder boundaries and UTF-8 regressions. The
+initial run is preserved separately.
 
 | Area | Options and behavior |
 | --- | --- |
@@ -27,7 +27,7 @@ This establishes agreement for the recorded cases and reference version.
 | Context and limits | `-A N`, `-B N`, `-C N`, `-m N`; overlapping context is emitted once, disjoint groups use `--` |
 | Traversal | Directory recursion, `.gitignore` / `.ignore`, `-g GLOB`, `--hidden`, `--no-ignore`, `--files`, `-L` / `--follow`, explicit symlink paths |
 | Record handling | LF, CRLF, missing final newline, UTF-8 byte offsets, `-a`, `--crlf`, `--null-data`, `-U`, `--multiline-dotall` |
-| Encoding | UTF-8 BOM, UTF-16 LE/BE BOM, supplementary scalars, malformed UTF-16 surrogate units and odd tails |
+| Encoding | UTF-8/UTF-16 BOM, `-E` / `--encoding`, `--no-encoding`, all 39 selectable WHATWG encodings and 222 labels, malformed bytes and decoder boundaries |
 | Deterministic controls | `--color=never`, `--no-heading`, `--threads=1`, `--sort=path`, `--no-mmap`, `--mmap` |
 | Streaming | Explicit `-` and implicit stdin, mixed stdin/file paths, `--no-mmap` file reads and pipes |
 | Binary handling | Default explicit-file/stdin and traversal policies, `--binary`, `-a`, NUL detection before/after 64 KiB, summary modes, context, raw bytes and NUL patterns |
@@ -96,7 +96,7 @@ every short-read schedule on an arbitrarily timed binary pipe.
 
 More general ignore/glob syntax remains incomplete; see [ignore.md](ignore.md)
 for module boundaries and pending syntax. Automatic BOM decoding and the listed
-binary cases are covered, while arbitrary encoding selection remains untested.
+binary cases and all WHATWG encoding selections are covered on the listed corpus.
 The suite also does not
 yet cover symlink cycles, inaccessible paths, every output-mode precedence
 combination, or platform-specific filesystem behavior.
@@ -174,6 +174,63 @@ were unchanged at the start and end. The tested zgrep SHA-256 is
 the reference SHA-256 is
 `b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d`.
 The complete 611-case suite passed an rg 16-versus-rg 16 harness self-check.
+
+## Named encoding additions
+
+Suite version 7 retains all 611 earlier cases and adds 1023 encoding cases,
+for 1434 deterministic plus 200 randomized cases. Every canonical family uses
+representable non-ASCII text, with supplementary UTF-16/GB18030 characters,
+extended Korean text, and currency characters that distinguish Windows encodings
+from related ISO encodings. The corpus checks file/stdin, pinned reader/mmap,
+multiline search, decoded byte offsets and columns after non-ASCII text,
+counts/quiet/max/context/multiple paths, and high-byte or malformed edge input.
+
+The complete label data comes from `encoding_rs` 0.8.44's paired
+`LABELS_SORTED` and `ENCODINGS_IN_LABEL_SORT` tables. All 222 accepted label-to-
+family pairs were checked against that source. Its six replacement labels are
+rejected by ripgrep's `for_label_no_replacement`; see
+[encoding-reference.md](encoding-reference.md) for the source and retained
+notices. Ordinary labels use ASCII case folding and trim only ASCII space,
+tab, LF, CR and form feed. The CLI controls `auto` and `none` must be exactly
+lowercase; uppercase or padded forms are rejected. `--no-encoding` resets to
+auto. `ascii` and `iso-8859-1` select Windows-1252, not an ASCII-only decoder.
+
+Auto leaves unmarked bytes and malformed UTF-8 raw, stripping a source UTF-8
+BOM where present. Explicit UTF-8 replaces malformed input. A source UTF-8 BOM
+does not override an explicit legacy encoding, while UTF-16 BOMs override the
+requested encoding. Source BOM removal and a decoder's matching-BOM removal are
+separate, so repeated and opposite-endian BOMs have dedicated cases. The short
+matrix includes empty, one-byte, incomplete `EF BB`, two-byte UTF-16 BOM-only,
+and three-byte UTF-8 BOM-only input. Encoding recognition needs three bytes,
+but source stripping independently removes a two-byte UTF-16 BOM at EOF;
+`none` preserves those bytes. UTF-32 labels are rejected, and auto does not add
+UTF-32 sniffing.
+
+Curated cases check Big5's four double-scalar sequences, Shift_JIS invalid/private
+bytes, GBK four-byte decoding and 2022 mapping points, GB18030 truncated and
+out-of-range sequences, ASCII-trail reconsumption in CJK, ISO-2022-JP escapes
+and state changes, and UTF-16 high-surrogate/odd tails at EOF. The decoder binary
+cases distinguish the three-byte peeker, 8192-byte raw decoder batches, expanded
+UTF-8 offsets, and short-prefix delivery. Binary diagnostics use decoded UTF-8
+offsets after transcoding.
+
+The initial [encoding report](evidence/encoding-differential-initial.json)
+records 1616 agreements across the previous 1630 cases, with unchanged executable
+hashes. All earlier 611 cases agree. Eleven differences concern `--no-encoding`
+resetting to raw `none` rather than auto; three concern invalid UTF-8 byte `C0`
+being emitted as `U+0001` instead of a replacement character. Four regression
+cases were added afterward for malformed UTF-8 leads and scalar boundaries,
+including legitimate NUL/SOH controls that must remain intact. The complete
+1634-case corpus passes the final zgrep build. The 118 Debug/ReleaseFast tests
+and 900 independent malformed-byte checks also pass; see
+[encoding-validation.md](evidence/encoding-validation.md). Run the
+full suite or use `--case encoding-` for the affected cases:
+
+```sh
+python3 tools/differential.py --zgrep zig-out/bin/zgrep \
+  --rg /home/passchaos/Work/ripgrep/target/release/rg \
+  --random-cases 200 --output encoding-differential.json
+```
 
 ## Differential validation
 
@@ -264,6 +321,30 @@ constant memory bound for arbitrary long records or multiline regexes.
 The memory and differential reports tested the same zgrep executable hash.
 The earlier successful memory run remains in
 [stream-memory-initial.json](evidence/stream-memory-initial.json).
+
+The memory tool also generates all 39 named WHATWG wire formats, plus `latin1`.
+`--encoding` selects the generated format; named formats automatically pass the
+matching `-E` label to each child. `-E` / `--search-encoding` overrides that label.
+Each named stream searches its non-ASCII sample rather than a common ASCII word,
+and the generated prefix puts multibyte text or stateful escapes across read
+boundaries. The existing ASCII and hyphenated UTF-16 auto formats retain their
+original behavior. For example:
+
+```sh
+python3 tools/stream_memory.py --zgrep zig-out/bin/zgrep \
+  --rg /home/passchaos/Work/ripgrep/target/release/rg --size-mib 256 \
+  --encoding iso-8859-2 --encoding windows-1252 --encoding gb18030 \
+  --encoding big5 --encoding euc-kr --encoding iso-2022-jp \
+  --max-rss-mib 64 --output encoding-memory.json
+```
+
+Reference-only 1 MiB self-checks cover all 43 generated formats, including the
+three original auto formats and `latin1`, plus explicit label overrides.
+These checks validate generated counts, byte output and exit-before-EOF behavior.
+The final zgrep build passed 205 all-format 1 MiB cases and 60 representative
+256 MiB cases, with 64 MiB RSS limits and EOF-before-exit checks; all report
+hashes match the final differential binary. Optional
+address-space limits now run a one-record probe for each chosen encoding.
 
 Useful library gates should verify the same properties below the CLI:
 

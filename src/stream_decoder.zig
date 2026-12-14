@@ -1,8 +1,11 @@
 //! Incremental automatic BOM decoding with a reusable UTF-8 output buffer.
 const std = @import("std");
 const utf16 = @import("icuz").utf16;
+const types = @import("encoding/types.zig");
+const Transcoder = @import("encoding/transcoder.zig").Transcoder;
+pub const Options = types.Options;
 
-const Mode = enum { detect, raw, utf16_le, utf16_be };
+const Mode = enum { detect, raw, utf16_le, utf16_be, named };
 const State = struct {
     mode: Mode = .detect,
     prefix: [3]u8 = undefined,
@@ -10,22 +13,35 @@ const State = struct {
     odd: ?u8 = null,
     high: ?u16 = null,
     payload_start: bool = true,
+    transcoder: ?Transcoder = null,
     finished: bool = false,
 };
 
 pub const Decoder = struct {
+    pub const Options = types.Options;
+
     allocator: std.mem.Allocator,
+    options: types.Options = .{},
     output: std.ArrayList(u8) = .empty,
     state: State = .{},
+    last_result: []const u8 = "",
+    last_owned: bool = false,
+    result_taken: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Decoder {
-        return .{ .allocator = allocator };
+        return initWithOptions(allocator, .{});
+    }
+
+    pub fn initWithOptions(allocator: std.mem.Allocator, options: types.Options) Decoder {
+        var self = Decoder{ .allocator = allocator, .options = options };
+        if (!options.bom_sniffing) self.activateSelected();
+        return self;
     }
 
     /// Release reusable storage and reset the decoder to its initial state.
     pub fn deinit(self: *Decoder) void {
         self.output.deinit(self.allocator);
-        self.* = init(self.allocator);
+        self.* = initWithOptions(self.allocator, self.options);
     }
 
     /// Return newly decoded bytes, which either borrow input or use the
@@ -33,7 +49,8 @@ pub const Decoder = struct {
     /// borrowed input must remain alive for that duration. An incomplete BOM,
     /// UTF-16 unit, or surrogate pair can produce an empty result.
     ///
-    /// Unmarked input and UTF-8 BOM input pass through without UTF-8 validation.
+    /// Automatic unmarked/UTF-8 BOM input passes through without validation.
+    /// Explicit encodings transcode with replacement, including explicit UTF-8.
     /// eof flushes pending bytes and may accompany empty input. After a
     /// successful eof, every further feed returns error.StreamFinished.
     /// Allocation failure preserves parsing state so the same input can be retried.
@@ -41,6 +58,8 @@ pub const Decoder = struct {
         if (self.state.finished) return error.StreamFinished;
         const previous = self.state;
         self.output.clearRetainingCapacity();
+        self.last_result = "";
+        self.last_owned = false;
         errdefer {
             self.state = previous;
             self.output.clearRetainingCapacity();
@@ -50,23 +69,39 @@ pub const Decoder = struct {
         if (self.state.mode == .detect) {
             const previous_prefix_len = self.state.prefix_len;
             var cursor: usize = 0;
+            var bom_length: u2 = 0;
             while (self.state.mode == .detect and cursor < input.len) : (cursor += 1) {
                 self.state.prefix[self.state.prefix_len] = input[cursor];
                 self.state.prefix_len += 1;
-                self.detectPrefix();
+                bom_length = self.detectPrefix();
             }
             if (self.state.mode == .detect) {
                 if (!eof) return "";
-                self.state.mode = .raw;
+                // BomPeeker strips a two-byte UTF-16 mark independently of
+                // PossibleBom's three-byte requirement for encoding selection.
+                if (self.options.bom_sniffing and self.state.prefix_len == 2 and
+                    ((self.state.prefix[0] == 0xff and self.state.prefix[1] == 0xfe) or
+                        (self.state.prefix[0] == 0xfe and self.state.prefix[1] == 0xff)))
+                {
+                    self.state.prefix_len = 0;
+                }
+                self.activateSelected();
             }
             remaining = input[cursor..];
-            if (self.state.mode == .raw and self.state.prefix_len != 0) {
+            // PossibleBom requires three source bytes even for UTF-16. Its
+            // third byte is payload and belongs to the current input chunk.
+            if (bom_length == 2) remaining = input[cursor - 1 ..];
+            if (self.state.prefix_len != 0) {
                 if (previous_prefix_len == 0) {
                     // Every inspected byte belongs to this input, so it can
                     // pass through directly after a BOM mismatch.
                     remaining = input;
-                } else {
+                } else if (self.state.mode == .raw) {
                     try self.output.appendSlice(self.allocator, self.state.prefix[0..self.state.prefix_len]);
+                } else if (self.state.mode == .named) {
+                    try self.state.transcoder.?.feed(self.allocator, self.state.prefix[0..self.state.prefix_len], false, &self.output);
+                } else {
+                    try self.feedUtf16(self.state.prefix[0..self.state.prefix_len], false);
                 }
                 self.state.prefix_len = 0;
             }
@@ -74,42 +109,105 @@ pub const Decoder = struct {
 
         if (self.state.mode == .raw) {
             if (self.output.items.len == 0) {
-                self.state.finished = eof;
-                return remaining;
+                return self.result(remaining, false, eof);
             }
             try self.output.appendSlice(self.allocator, remaining);
+        } else if (self.state.mode == .named) {
+            try self.state.transcoder.?.feed(self.allocator, remaining, eof, &self.output);
         } else {
             try self.feedUtf16(remaining, eof);
         }
-        self.state.finished = eof;
-        return self.output.items;
+        return self.result(self.output.items, true, eof);
     }
 
-    fn detectPrefix(self: *Decoder) void {
+    /// Whether the resolved mode converts input to UTF-8. While the initial
+    /// BOM prefix remains incomplete, no mode has been resolved yet.
+    pub fn isTranscoding(self: *const Decoder) bool {
+        return switch (self.state.mode) {
+            .named, .utf16_le, .utf16_be => true,
+            .raw, .detect => false,
+        };
+    }
+
+    /// Transfer the last feed's result after successful EOF. Borrowed raw input
+    /// stays borrowed; owned output survives decoder deinit without a copy.
+    /// Results from earlier feeds must already have been consumed by the caller.
+    pub fn takeResult(self: *Decoder) !types.Decoded {
+        if (!self.state.finished) return error.StreamNotFinished;
+        if (self.result_taken) return error.ResultTaken;
+        if (self.last_owned) {
+            const bytes = self.output.items;
+            const owned = if (self.output.capacity != 0) self.output.allocatedSlice() else null;
+            self.output = .empty;
+            self.last_result = bytes;
+            self.last_owned = false;
+            self.result_taken = true;
+            return .{ .bytes = bytes, .owned = owned };
+        }
+        self.result_taken = true;
+        return .{ .bytes = self.last_result };
+    }
+
+    fn result(self: *Decoder, bytes: []const u8, owned: bool, eof: bool) []const u8 {
+        self.state.finished = eof;
+        self.last_result = bytes;
+        self.last_owned = owned;
+        return bytes;
+    }
+
+    fn activateSelected(self: *Decoder) void {
+        if (self.options.encoding) |encoding| {
+            self.activate(encoding.kind);
+        } else self.state.mode = .raw;
+    }
+
+    fn activate(self: *Decoder, kind: @import("icuz").charset.Encoding) void {
+        switch (kind) {
+            .utf16_le => self.state.mode = .utf16_le,
+            .utf16_be => self.state.mode = .utf16_be,
+            else => {
+                self.state.mode = .named;
+                self.state.transcoder = Transcoder.init(kind);
+            },
+        }
+    }
+
+    fn detectPrefix(self: *Decoder) u2 {
         const prefix = self.state.prefix;
         switch (self.state.prefix_len) {
             1 => {
                 if (prefix[0] != 0xef and prefix[0] != 0xff and prefix[0] != 0xfe) {
-                    self.state.mode = .raw;
+                    self.activateSelected();
                 }
             },
             2 => {
-                if (prefix[0] == 0xff and prefix[1] == 0xfe) {
-                    self.state.mode = .utf16_le;
-                    self.state.prefix_len = 0;
-                } else if (prefix[0] == 0xfe and prefix[1] == 0xff) {
-                    self.state.mode = .utf16_be;
-                    self.state.prefix_len = 0;
-                } else if (prefix[0] != 0xef or prefix[1] != 0xbb) {
-                    self.state.mode = .raw;
+                if (!((prefix[0] == 0xff and prefix[1] == 0xfe) or
+                    (prefix[0] == 0xfe and prefix[1] == 0xff) or
+                    (prefix[0] == 0xef and prefix[1] == 0xbb)))
+                {
+                    self.activateSelected();
                 }
             },
             3 => {
-                self.state.mode = .raw;
-                if (std.mem.eql(u8, &prefix, "\xef\xbb\xbf")) self.state.prefix_len = 0;
+                if (prefix[0] == 0xff and prefix[1] == 0xfe) {
+                    self.state.mode = .utf16_le;
+                    self.state.prefix_len = 0;
+                    return 2;
+                }
+                if (prefix[0] == 0xfe and prefix[1] == 0xff) {
+                    self.state.mode = .utf16_be;
+                    self.state.prefix_len = 0;
+                    return 2;
+                }
+                self.activateSelected();
+                if (std.mem.eql(u8, &prefix, "\xef\xbb\xbf")) {
+                    self.state.prefix_len = 0;
+                    return 3;
+                }
             },
             else => unreachable,
         }
+        return 0;
     }
 
     fn feedUtf16(self: *Decoder, input: []const u8, eof: bool) !void {
@@ -123,8 +221,30 @@ pub const Decoder = struct {
                 cursor = 1;
             }
         }
-        while (input.len - cursor >= 2) : (cursor += 2) {
+        var scalar_units: usize = 0;
+        while (input.len - cursor >= 2) {
+            if (scalar_units == 0 and self.state.high == null and input.len - cursor >= 64) {
+                // Serialized UTF-16 can begin at any byte alignment, including
+                // after completing a carried odd byte. Load bytes, then use
+                // std's shuffle to separate the two bytes of each code unit.
+                const block = @as(*align(1) const @Vector(64, u8), @ptrCast(input.ptr + cursor)).*;
+                const lanes = std.simd.deinterlace(2, block);
+                const low = if (endian == .little) lanes[0] else lanes[1];
+                const high = if (endian == .little) lanes[1] else lanes[0];
+                if (@reduce(.Or, high) == 0 and @reduce(.Or, low) < 0x80) {
+                    const ascii: [32]u8 = low;
+                    try self.output.appendSlice(self.allocator, &ascii);
+                    self.state.payload_start = false;
+                    cursor += 64;
+                    continue;
+                }
+                // Consume this failed window with the existing scalar decoder
+                // before probing again; mixed text avoids overlapping loads.
+                scalar_units = 32;
+            }
             try self.acceptUnit(std.mem.readInt(u16, input[cursor..][0..2], endian));
+            cursor += 2;
+            if (scalar_units != 0) scalar_units -= 1;
         }
         if (cursor < input.len) self.state.odd = input[cursor];
 
@@ -350,4 +470,180 @@ test "stream decoder allocation failure preserves pending state for retry" {
     try retryAfterFailure("\xff\xfe\x00\xd8", "A\x00", "�A");
     try retryAfterFailure("\xff\xfe\x00\xd8z", "", "�");
     try retryAfterFailure("\xef", "X", "\xefX");
+    try retryAfterFailure("\xff\xfe", "A\x00" ** 96, "A" ** 96);
+}
+
+fn checkUtf16VectorSplit(input: []const u8, expected: []const u8, cut: usize) !void {
+    var decoder = Decoder.init(std.testing.allocator);
+    defer decoder.deinit();
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(std.testing.allocator);
+    try actual.appendSlice(std.testing.allocator, try decoder.feed(input[0..cut], false));
+    try actual.appendSlice(std.testing.allocator, try decoder.feed(input[cut..], true));
+    try std.testing.expectEqualStrings(expected, actual.items);
+}
+
+test "stream decoder UTF16 ASCII blocks preserve boundaries surrogates BOM and controls" {
+    const pair_boundary = ([_]u16{'A'} ** 31) ++ [_]u16{ 0xd83d, 0xde00 } ++ ([_]u16{'B'} ** 64);
+    const low_boundary = ([_]u16{'A'} ** 31) ++ [_]u16{0xdc00} ++ ([_]u16{'B'} ** 64);
+    const high_then_ascii = [_]u16{0xd800} ++ ([_]u16{'A'} ** 96);
+    const latin_boundary = ([_]u16{'A'} ** 31) ++ [_]u16{0x00e9} ++ ([_]u16{'B'} ** 64);
+    const cjk_boundary = ([_]u16{'A'} ** 64) ++ [_]u16{0x4e2d} ++ ([_]u16{'B'} ** 64);
+    const initial_bom = [_]u16{0xfeff} ++ ([_]u16{'A'} ** 96);
+    const content_bom = ([_]u16{'A'} ** 32) ++ [_]u16{0xfeff} ++ ([_]u16{'B'} ** 64);
+    const controls = ([_]u16{'A'} ** 16) ++ [_]u16{ 0, '\n' } ++ ([_]u16{'B'} ** 78);
+    const high_tail = ([_]u16{'A'} ** 32) ++ [_]u16{0xd800};
+    const low_tail = ([_]u16{'A'} ** 32) ++ [_]u16{0xdc00};
+    const ascii = [_]u16{'A'} ** 96;
+    const samples = [_]struct { units: []const u16, expected: []const u8, odd: ?u8 = null }{
+        .{ .units = &pair_boundary, .expected = ("A" ** 31) ++ "😀" ++ ("B" ** 64) },
+        .{ .units = &low_boundary, .expected = ("A" ** 31) ++ "�" ++ ("B" ** 64) },
+        .{ .units = &high_then_ascii, .expected = "�" ++ ("A" ** 96) },
+        .{ .units = &latin_boundary, .expected = ("A" ** 31) ++ "é" ++ ("B" ** 64) },
+        .{ .units = &cjk_boundary, .expected = ("A" ** 64) ++ "中" ++ ("B" ** 64) },
+        .{ .units = &initial_bom, .expected = "A" ** 96 },
+        .{ .units = &content_bom, .expected = ("A" ** 32) ++ "\u{feff}" ++ ("B" ** 64) },
+        .{ .units = &controls, .expected = ("A" ** 16) ++ "\x00\n" ++ ("B" ** 78) },
+        .{ .units = &ascii, .expected = ("A" ** 96) ++ "�", .odd = 0x41 },
+        .{ .units = &high_tail, .expected = ("A" ** 32) ++ "�", .odd = 0x41 },
+        .{ .units = &low_tail, .expected = ("A" ** 32) ++ "��", .odd = 0x41 },
+    };
+    for ([_]std.builtin.Endian{ .little, .big }) |endian| {
+        for (samples) |sample| {
+            const byte_count = 2 + sample.units.len * 2 + @as(usize, if (sample.odd != null) 1 else 0);
+            const storage = try std.testing.allocator.alloc(u8, byte_count + 1);
+            defer std.testing.allocator.free(storage);
+            // Deliberately offset the source: the SIMD path must never require
+            // u16 alignment, even when byte carries resume within a chunk.
+            const input = storage[1..];
+            std.mem.writeInt(u16, input[0..2], 0xfeff, endian);
+            for (sample.units, 0..) |unit, index| std.mem.writeInt(u16, input[2 + index * 2 ..][0..2], unit, endian);
+            if (sample.odd) |byte| input[byte_count - 1] = byte;
+            for (0..input.len + 1) |cut| try checkUtf16VectorSplit(input, sample.expected, cut);
+        }
+    }
+}
+
+const NamedCase = struct { options: types.Options, input: []const u8, expected: []const u8 };
+
+fn checkNamedPartition(sample: NamedCase, cuts: usize, eof_on_last: bool) !void {
+    var decoder = Decoder.initWithOptions(std.testing.allocator, sample.options);
+    defer decoder.deinit();
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(std.testing.allocator);
+    var start: usize = 0;
+    for (1..sample.input.len + 1) |end| {
+        const last = end == sample.input.len;
+        if (!last and cuts & (@as(usize, 1) << @intCast(end - 1)) == 0) continue;
+        try actual.appendSlice(std.testing.allocator, try decoder.feed(sample.input[start..end], last and eof_on_last));
+        start = end;
+    }
+    if (!eof_on_last) try actual.appendSlice(std.testing.allocator, try decoder.feed("", true));
+    try std.testing.expectEqualStrings(sample.expected, actual.items);
+    try std.testing.expectError(error.StreamFinished, decoder.feed("", true));
+}
+
+test "stream decoder named encodings and BOM precedence match every partition" {
+    const samples = [_]NamedCase{
+        .{ .options = .{ .encoding = .{ .kind = .utf8 } }, .input = "X\xff", .expected = "X�" },
+        .{ .options = .{ .encoding = .{ .kind = .windows_1252 } }, .input = "\xef\xbb\xbfX\xff", .expected = "Xÿ" },
+        .{ .options = .{ .encoding = .{ .kind = .windows_1252 } }, .input = "\xef\xbb\xbf\xef\xbb\xbfX", .expected = "ï»¿X" },
+        .{ .options = .{ .encoding = .{ .kind = .utf8 } }, .input = "\xef\xbb\xbf\xef\xbb\xbf\xff", .expected = "�" },
+        .{ .options = .{ .encoding = .{ .kind = .utf16_be } }, .input = "\xff\xfeA\x00", .expected = "A" },
+        .{ .options = .{ .encoding = .{ .kind = .utf8 } }, .input = "\xfe\xff\x00A", .expected = "A" },
+        .{ .options = .{ .encoding = .{ .kind = .windows_1252 } }, .input = "\xff\xfe\xff\xfeA\x00", .expected = "A" },
+        .{ .options = .{ .encoding = .{ .kind = .utf16_le }, .bom_sniffing = false }, .input = "\xff\xfe\xff\xfeA\x00", .expected = "\u{feff}A" },
+        .{ .options = .{ .encoding = .{ .kind = .utf8 }, .bom_sniffing = false }, .input = "\xef\xbb\xbf\xef\xbb\xbfX\xff", .expected = "\u{feff}X�" },
+        .{ .options = .{ .bom_sniffing = false }, .input = "\xff\xfeA\x00", .expected = "\xff\xfeA\x00" },
+        .{ .options = .{ .encoding = .{ .kind = .gbk } }, .input = "\x81\x30\x81\x30", .expected = "\u{80}" },
+        .{ .options = .{ .encoding = .{ .kind = .big5 } }, .input = "\x88\x62\x88\xa3", .expected = "Ê\u{304}ê\u{304}" },
+        .{ .options = .{ .encoding = .{ .kind = .iso_2022_jp } }, .input = "\x1b$B$3\x1b(BA", .expected = "こA" },
+    };
+    for (samples) |sample| {
+        const partitions = @as(usize, 1) << @intCast(sample.input.len - 1);
+        for (0..partitions) |cuts| {
+            inline for (.{ false, true }) |eof_on_last| try checkNamedPartition(sample, cuts, eof_on_last);
+        }
+    }
+}
+
+test "stream decoder short BOM stripping is independent of encoding override" {
+    const samples = [_]struct { sample: NamedCase, transcoding: bool }{
+        .{ .sample = .{ .options = .{}, .input = "\xff\xfe", .expected = "" }, .transcoding = false },
+        .{ .sample = .{ .options = .{}, .input = "\xfe\xff", .expected = "" }, .transcoding = false },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .utf16_le } }, .input = "\xff\xfe", .expected = "" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .utf16_be } }, .input = "\xfe\xff", .expected = "" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .utf16_be } }, .input = "\xff\xfe", .expected = "" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .windows_1252 } }, .input = "\xff\xfe", .expected = "" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .windows_1252 } }, .input = "\xfe\xff", .expected = "" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .utf8 } }, .input = "\xff\xfe", .expected = "" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .bom_sniffing = false }, .input = "\xff\xfe", .expected = "\xff\xfe" }, .transcoding = false },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .utf16_le }, .bom_sniffing = false }, .input = "\xff\xfe", .expected = "" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .utf16_be }, .bom_sniffing = false }, .input = "\xff\xfe", .expected = "\u{fffe}" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .windows_1252 }, .bom_sniffing = false }, .input = "\xff\xfe", .expected = "ÿþ" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .windows_1252 }, .bom_sniffing = false }, .input = "\xfe\xff", .expected = "þÿ" }, .transcoding = true },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .utf8 }, .bom_sniffing = false }, .input = "\xff\xfe", .expected = "��" }, .transcoding = true },
+        .{ .sample = .{ .options = .{}, .input = "\xef\xbb\xbf", .expected = "" }, .transcoding = false },
+        .{ .sample = .{ .options = .{ .encoding = .{ .kind = .utf8 } }, .input = "\xef\xbb\xbf", .expected = "" }, .transcoding = true },
+    };
+    for (samples) |item| {
+        var decoder = Decoder.initWithOptions(std.testing.allocator, item.sample.options);
+        defer decoder.deinit();
+        try std.testing.expectEqualStrings(item.sample.expected, try decoder.feed(item.sample.input, true));
+        try std.testing.expectEqual(item.transcoding, decoder.isTranscoding());
+        const partitions = @as(usize, 1) << @intCast(item.sample.input.len - 1);
+        for (0..partitions) |cuts| {
+            inline for (.{ false, true }) |eof_on_last| try checkNamedPartition(item.sample, cuts, eof_on_last);
+        }
+    }
+}
+
+test "stream decoder waits for the third UTF-16 BOM byte and preserves that payload" {
+    var decoder = Decoder.init(std.testing.allocator);
+    defer decoder.deinit();
+    try std.testing.expectEqualStrings("", try decoder.feed("\xff", false));
+    try std.testing.expect(!decoder.isTranscoding());
+    try std.testing.expectEqualStrings("", try decoder.feed("\xfe", false));
+    try std.testing.expect(!decoder.isTranscoding());
+    try std.testing.expectEqualStrings("A", try decoder.feed("A\x00", true));
+    try std.testing.expect(decoder.isTranscoding());
+}
+
+test "stream decoder takeResult transfers allocation and preserves borrowed input" {
+    var raw = Decoder.init(std.testing.allocator);
+    defer raw.deinit();
+    try std.testing.expectError(error.StreamNotFinished, raw.takeResult());
+    const input = "\xef\xbb\xbfraw\xff";
+    _ = try raw.feed(input, true);
+    var borrowed = try raw.takeResult();
+    defer borrowed.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("raw\xff", borrowed.bytes);
+    try std.testing.expectEqual(input.ptr + 3, borrowed.bytes.ptr);
+    try std.testing.expect(borrowed.owned == null);
+    try std.testing.expectError(error.ResultTaken, raw.takeResult());
+
+    var named = Decoder.initWithOptions(std.testing.allocator, .{ .encoding = .{ .kind = .utf8 } });
+    defer named.deinit();
+    const output = try named.feed("X\xff", true);
+    var owned = try named.takeResult();
+    defer owned.deinit(std.testing.allocator);
+    try std.testing.expectEqual(output.ptr, owned.bytes.ptr);
+    try std.testing.expect(owned.owned != null);
+    try std.testing.expect(owned.owned.?.len >= owned.bytes.len);
+    named.deinit();
+    try std.testing.expectEqualStrings("X�", owned.bytes);
+}
+
+fn namedAllocationTest(allocator: std.mem.Allocator) !void {
+    var decoder = Decoder.initWithOptions(allocator, .{ .encoding = .{ .kind = .windows_1252 } });
+    defer decoder.deinit();
+    _ = try decoder.feed("\xe9" ** 512, true);
+    var result = try decoder.takeResult();
+    defer result.deinit(allocator);
+    decoder.deinit();
+    try std.testing.expectEqualStrings("é" ** 512, result.bytes);
+}
+
+test "stream decoder named output transfer cleans up every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, namedAllocationTest, .{});
 }

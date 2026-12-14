@@ -24,7 +24,8 @@ import threading
 import time
 from dataclasses import dataclass
 
-from differential import emit, executable, file_sha256, finish_metadata, utc_now
+from differential import (ENCODING_SPECS, encode_fixture, emit, executable,
+                          file_sha256, finish_metadata, utc_now)
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,8 @@ class Stream:
     prefix: bytes
     row: bytes
     rows: int
+    pattern: str = "alpha"
+    search_encoding: str | None = None
 
     @property
     def bytes(self) -> int:
@@ -43,13 +46,28 @@ def make_stream(encoding: str, size_bytes: int) -> Stream:
     if encoding == "ascii":
         prefix = b""
         row = b"alpha beta gamma delta epsilon ".ljust(127, b" ") + b"\n"
-    else:
+        pattern, search_encoding = "alpha", None
+    elif encoding in ("utf-16-le", "utf-16-be"):
         prefix = b"\xff\xfe" if encoding == "utf-16-le" else b"\xfe\xff"
         row = ("alpha 猫 😀 beta ".ljust(126) + "\n").encode(encoding)
+        pattern, search_encoding = "alpha", None
+    else:
+        canonical = "windows-1252" if encoding == "latin1" else encoding
+        pattern = ENCODING_SPECS[canonical][1]
+        search_encoding = encoding
+        if canonical.startswith("utf-16"):
+            # Put a surrogate pair across the 64 KiB fill boundary.
+            prefix = encode_fixture(canonical, "x" * 125 + "\n")
+            row = encode_fixture(canonical, f"{pattern} alpha beta ".ljust(126) + "\n")
+        else:
+            # The first multibyte character or stateful escape crosses a fill.
+            prefix = b"x" * 126 + b"\n"
+            content = encode_fixture(canonical, f"{pattern} alpha beta ")
+            row = content.ljust(127, b" ") + b"\n"
     rows = (size_bytes - len(prefix)) // len(row)
     if rows < 1:
         raise ValueError("the requested stream must contain at least one complete row")
-    return Stream(encoding, prefix, row, rows)
+    return Stream(encoding, prefix, row, rows, pattern, search_encoding)
 
 
 def run_pipe(command: list[str], stream: Stream, *, infinite: bool, timeout: float,
@@ -182,8 +200,9 @@ def main() -> int:
     parser.add_argument("--rg", default="rg")
     parser.add_argument("--build-label", help="caller-supplied description of the zgrep build")
     parser.add_argument("--size-mib", type=int, default=256)
-    parser.add_argument("--encoding", action="append", choices=["ascii", "utf-16-le", "utf-16-be"],
-                        help="repeat to include multiple encodings; default ascii")
+    parser.add_argument("--encoding", action="append", choices=["ascii", "utf-16-le", "utf-16-be", "latin1", *ENCODING_SPECS],
+                        help="wire format; named formats automatically pass matching -E; repeatable, default ascii")
+    parser.add_argument("-E", "--search-encoding", help="override the CLI decoding label for every selected stream")
     parser.add_argument("--timeout", type=float, default=30, help="seconds per finite child invocation")
     parser.add_argument("--early-timeout", type=float, default=5, help="seconds per infinite-pipe invocation")
     parser.add_argument("--slow-delay", type=float, default=0.02, help="seconds between infinite-producer blocks")
@@ -218,14 +237,6 @@ def main() -> int:
             binary["sha256_start"] = file_sha256(binary["path"])
         common = ["--color=never", "--no-heading", "--threads=1", "--no-mmap", "-a", "-F"]
         report["common_args"] = common
-        if args.limit_as_mib is not None:
-            probe_stream = Stream("ascii", b"", b"alpha\n", 1)
-            probe = run_pipe([zgrep, *common, "-c", "alpha", "-"], probe_stream, infinite=False,
-                             timeout=args.timeout, slow_delay=0, limit_as_mib=args.limit_as_mib)
-            report["address_space_probe"] = describe(probe)
-            if not valid_process(probe) or probe["returncode"] != 0 or probe["stdout"] != b"1\n":
-                raise ValueError("short-input probe failed under the explicit RLIMIT_AS; "
-                                 "the chosen address-space budget is not validated for this build")
         scenarios = [("count", ("-c",), False), ("quiet", ("-q",), False),
                      ("max-count", ("-m", "1", "-c"), False),
                      ("slow-quiet", ("-q",), True), ("slow-max-count", ("-m", "1", "-c"), True)]
@@ -235,8 +246,20 @@ def main() -> int:
                 raise ValueError("no scenarios match --scenario")
         for encoding in args.encoding or ["ascii"]:
             stream = make_stream(encoding, args.size_mib * 1024 * 1024)
+            decoding = args.search_encoding if args.search_encoding is not None else stream.search_encoding
+            encoding_args = ["-E", decoding] if decoding is not None else []
+            if args.limit_as_mib is not None:
+                probe_stream = Stream(encoding, stream.prefix, stream.row, 1, stream.pattern, decoding)
+                probe = run_pipe([zgrep, *common, *encoding_args, "-c", stream.pattern, "-"], probe_stream,
+                                 infinite=False, timeout=args.timeout, slow_delay=0, limit_as_mib=args.limit_as_mib)
+                described_probe = {"encoding": encoding, "decoding": decoding, **describe(probe)}
+                report.setdefault("address_space_probes", []).append(described_probe)
+                report.setdefault("address_space_probe", described_probe)
+                if not valid_process(probe) or probe["returncode"] != 0 or probe["stdout"] != b"1\n":
+                    raise ValueError(f"short-input {encoding} probe failed under the explicit RLIMIT_AS; "
+                                     "the chosen address-space budget is not validated for this build and encoding")
             for name, options, infinite in scenarios:
-                query = [*common, *options, "alpha", "-"]
+                query = [*common, *encoding_args, *options, stream.pattern, "-"]
                 expected = b"" if "quiet" in name else f"{stream.rows if name == 'count' else 1}\n".encode("ascii")
                 timeout = args.early_timeout if infinite else args.timeout
                 delay = args.slow_delay if infinite else 0
@@ -252,6 +275,7 @@ def main() -> int:
                           and actual["stdout"] == reference["stdout"] and rss_ok
                           and (not infinite or actual["exited_before_eof"]))
                 report["cases"].append({"name": f"{encoding}-{name}", "encoding": encoding,
+                                        "decoding": decoding, "pattern": stream.pattern,
                                         "input_bytes": None if infinite else stream.bytes, "row_bytes": len(stream.row),
                                         "finite_rows": None if infinite else stream.rows, "args": query,
                                         "expected_stdout": expected.decode("ascii"), "reference_valid": reference_valid,

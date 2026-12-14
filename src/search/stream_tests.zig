@@ -1,5 +1,6 @@
 const std = @import("std");
 const Searcher = @import("../searcher.zig").Searcher;
+const Workspace = @import("workspace.zig").Workspace;
 const types = @import("types.zig");
 const Matcher = @import("../matcher.zig").Matcher;
 
@@ -41,7 +42,7 @@ test "reader matches slice events across chunks with context Unicode and EOF" {
             const searcher = Searcher.init(allocator, options);
             var expected = Recorder{ .output = .init(allocator) };
             defer expected.output.deinit();
-            const slice_stats = try searcher.searchSlice(&matcher, decoded.bytes, .{ .context = &expected, .emit = Recorder.emit });
+            const slice_stats = try searcher.searchDecodedSlice(&matcher, decoded.bytes, .{ .context = &expected, .emit = Recorder.emit });
             for ([_]usize{ 1, 2, 3, 7, 31, 65536 }) |size| {
                 var actual = Recorder{ .output = .init(allocator) };
                 defer actual.output.deinit();
@@ -171,11 +172,11 @@ const GeneratedReader = struct {
 test "reader stops before a later read error and propagates required reads" {
     var matcher = try Matcher.init(std.testing.allocator, &.{"hit"}, .{});
     defer matcher.deinit();
-    var early = GeneratedReader{ .remaining = 1024, .fail_after = 1 };
+    var early = GeneratedReader{ .remaining = 1024, .fail_after = 2 };
     const stats = try Searcher.init(std.testing.allocator, .{ .binary = .text, .max_count = 1 }).searchReader(&matcher, &early.interface, .{ .buffer_size = 4 }, null);
     try std.testing.expectEqual(@as(u64, 1), stats.matched_lines);
-    try std.testing.expectEqual(@as(usize, 1), early.reads);
-    var needed = GeneratedReader{ .remaining = 1024, .fail_after = 1 };
+    try std.testing.expectEqual(@as(usize, 2), early.reads);
+    var needed = GeneratedReader{ .remaining = 1024, .fail_after = 2 };
     try std.testing.expectError(error.ReadFailed, Searcher.init(std.testing.allocator, .{ .binary = .text }).searchReader(&matcher, &needed.interface, .{ .buffer_size = 4 }, null));
 }
 
@@ -221,9 +222,76 @@ test "reader retains context for large input under a fixed allocator budget" {
 test "reader reads required after context and stops before a further failing read" {
     var matcher = try Matcher.init(std.testing.allocator, &.{"hit"}, .{});
     defer matcher.deinit();
-    var reader = GeneratedReader{ .remaining = 16, .pattern = "hit\nno!\n", .fail_after = 2 };
+    var reader = GeneratedReader{ .remaining = 16, .pattern = "hit\nno!\n", .fail_after = 3 };
     const stats = try Searcher.init(std.testing.allocator, .{ .binary = .text, .max_count = 1, .after_context = 1 }).searchReader(&matcher, &reader.interface, .{ .buffer_size = 4 }, null);
-    try std.testing.expectEqual(@as(usize, 2), reader.reads);
+    try std.testing.expectEqual(@as(usize, 3), reader.reads);
     try std.testing.expectEqual(@as(u64, 1), stats.matched_lines);
     try std.testing.expectEqual(@as(u64, 8), stats.bytes_searched);
+}
+
+test "configured raw slice reader and already-decoded slice agree" {
+    const allocator = std.testing.allocator;
+    var matcher = try Matcher.init(allocator, &.{"€"}, .{});
+    defer matcher.deinit();
+    const encoding = try @import("../encoding/labels.zig").Encoding.forLabel("windows-1252");
+    const searcher = Searcher.init(allocator, .{ .encoding = encoding });
+    const raw = "\x80\n";
+    var reader = std.Io.Reader.fixed(raw);
+    const slice = try searcher.searchSlice(&matcher, raw, null);
+    const streamed = try searcher.searchReader(&matcher, &reader, .{}, null);
+    const decoded = try searcher.searchDecodedSlice(&matcher, "€\n", null);
+    try std.testing.expectEqual(@as(u64, 1), slice.matched_lines);
+    try std.testing.expectEqualDeep(slice, streamed);
+    try std.testing.expectEqualDeep(slice, decoded);
+}
+
+test "disabled BOM sniffing preserves raw bytes in slice and reader" {
+    const allocator = std.testing.allocator;
+    var matcher = try Matcher.init(allocator, &.{"^alpha"}, .{});
+    defer matcher.deinit();
+    const input = "\xef\xbb\xbfalpha\n";
+    const disabled = Searcher.init(allocator, .{ .bom_sniffing = false });
+    var reader = std.Io.Reader.fixed(input);
+    try std.testing.expectEqual(@as(u64, 0), (try disabled.searchSlice(&matcher, input, null)).matched_lines);
+    try std.testing.expectEqual(@as(u64, 0), (try disabled.searchReader(&matcher, &reader, .{}, null)).matched_lines);
+    try std.testing.expectEqual(@as(u64, 1), (try Searcher.init(allocator, .{}).searchSlice(&matcher, input, null)).matched_lines);
+}
+
+test "search workspace reuses storage while resetting per-file state" {
+    const allocator = std.testing.allocator;
+    var workspace = Workspace.init(allocator);
+    defer workspace.deinit();
+    var matcher = try Matcher.init(allocator, &.{"hit"}, .{});
+    defer matcher.deinit();
+    const first_searcher = Searcher.init(allocator, .{ .max_count = 1, .before_context = 1, .after_context = 1 });
+    var first = std.Io.Reader.fixed("a\nhit\nb\nhit\n");
+    const stats = try first_searcher.searchReaderWithWorkspace(&matcher, &first, .{ .buffer_size = 64 }, &workspace, null);
+    try std.testing.expectEqual(@as(u64, 1), stats.matched_lines);
+    const storage = workspace.buffer.ptr;
+    var second = std.Io.Reader.fixed("miss\n");
+    const empty = try Searcher.init(allocator, .{}).searchReaderWithWorkspace(&matcher, &second, .{ .buffer_size = 8 }, &workspace, null);
+    try std.testing.expectEqual(@as(u64, 0), empty.matched_lines);
+    try std.testing.expectEqual(storage, workspace.buffer.ptr);
+    var encoded = std.Io.Reader.fixed("h\x00i\x00t\x00\n\x00");
+    const decoded = try Searcher.init(allocator, .{ .encoding = try @import("../encoding/labels.zig").Encoding.forLabel("utf-16le") }).searchReaderWithWorkspace(&matcher, &encoded, .{ .buffer_size = 8 }, &workspace, null);
+    try std.testing.expectEqual(@as(u64, 1), decoded.matched_lines);
+    try std.testing.expectEqual(storage, workspace.buffer.ptr);
+}
+
+test "search workspace frees the full grown allocation after a smaller active buffer" {
+    const allocator = std.testing.allocator;
+    var workspace = Workspace.init(allocator);
+    defer workspace.deinit();
+    var matcher = try Matcher.init(allocator, &.{"hit"}, .{});
+    defer matcher.deinit();
+    const input = try std.mem.concat(allocator, u8, &.{ "a" ** 100000, "hit\n" });
+    defer allocator.free(input);
+    var long = std.Io.Reader.fixed(input);
+    const searcher = Searcher.init(allocator, .{});
+    try std.testing.expectEqual(@as(u64, 1), (try searcher.searchReaderWithWorkspace(&matcher, &long, .{}, &workspace, null)).matched_lines);
+    try std.testing.expect(workspace.buffer.len >= 128 * 1024);
+    const storage = workspace.buffer.ptr;
+    var short = std.Io.Reader.fixed("hit\n");
+    try std.testing.expectEqual(@as(u64, 1), (try searcher.searchReaderWithWorkspace(&matcher, &short, .{ .buffer_size = 16 }, &workspace, null)).matched_lines);
+    try std.testing.expectEqual(storage, workspace.buffer.ptr);
 }

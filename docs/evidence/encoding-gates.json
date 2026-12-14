@@ -1,0 +1,48 @@
+{
+  "zig": "0.16.0",
+  "optimize": "ReleaseFast",
+  "target": "native",
+  "library_tests": {
+    "Debug": 118,
+    "ReleaseFast": 118
+  },
+  "differential": {
+    "total": 1634,
+    "passed": 1634,
+    "failed": 0,
+    "deterministic": 1434,
+    "stream": 75,
+    "binary": 51,
+    "filters": 112,
+    "encoding": 1023,
+    "randomized": 200,
+    "seconds": 5.472472995985299
+  },
+  "malformed": {
+    "total": 900,
+    "passed": 900,
+    "failed": 0
+  },
+  "memory_all": {
+    "total": 205,
+    "passed": 205,
+    "failed": 0
+  },
+  "memory_large": {
+    "total": 60,
+    "passed": 60,
+    "failed": 0
+  },
+  "rss_limit_mib": 64,
+  "peak_rss_mib_all": 21.82421875,
+  "peak_rss_mib_large": 21.56640625,
+  "whatwg_labels": 222,
+  "canonical_encodings": 39,
+  "benchmark_samples": 7,
+  "default_benchmark_success": true,
+  "explicit_benchmark_success": true,
+  "binary_sha256": "15eeb2201d1b1bd7c9df315f52cb285ca9ba15df1d728e81cf7e1ede69dec36e",
+  "reference_sha256": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+  "binary_integrity_verified": true,
+  "goal_complete": false
+}
