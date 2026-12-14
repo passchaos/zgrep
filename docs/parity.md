@@ -13,21 +13,23 @@ and makes the script exit with `2`, even if the search outputs agreed.
 
 ## Targeted command surface
 
-The table describes behavior exercised by the differential suite. Implementation
-and validation are still in progress; inclusion here is not a claim that every
-case currently passes.
+The table describes behavior exercised by the differential suite. The final
+saved run passes these cases; it does not prove agreement for every combination
+or arbitrary input.
 
 | Area | Options and behavior |
 | --- | --- |
 | Patterns | Positional `PATTERN`, repeated `-e PATTERN`, `-f FILE` with one pattern per line, basic regular expressions, `-F` fixed strings |
 | Matching | `-i`, `-s`, `-S`, `-w`, `-x`, `-v` |
 | Output | Matching lines, `-n`, `-b`, `--column`, `-o`, `-c`, `--count-matches`, `-q`, `-l`, `--files-without-match` |
-| File names | Multiple paths, `--no-filename`, `--with-filename` / `-H` |
+| File names | Multiple paths, `--no-filename` / `-I`, `--with-filename` / `-H`, `-0` NUL filename delimiters |
 | Context and limits | `-A N`, `-B N`, `-C N`, `-m N`; overlapping context is emitted once, disjoint groups use `--` |
 | Traversal | Directory recursion, `.gitignore` / `.ignore`, `-g GLOB`, `--hidden`, `--no-ignore`, `--files`, `-L` / `--follow`, explicit symlink paths |
 | Record handling | LF, CRLF, missing final newline, UTF-8 byte offsets, `-a`, `--crlf`, `--null-data`, `-U`, `--multiline-dotall` |
 | Encoding | UTF-8 BOM, UTF-16 LE/BE BOM, supplementary scalars, malformed UTF-16 surrogate units and odd tails |
-| Deterministic controls | `--color=never`, `--no-heading`, `--threads=1`, `--sort=path` |
+| Deterministic controls | `--color=never`, `--no-heading`, `--threads=1`, `--sort=path`, `--no-mmap`, `--mmap` |
+| Streaming | Explicit `-` and implicit stdin, mixed stdin/file paths, `--no-mmap` file reads and pipes |
+| Binary handling | Default explicit-file/stdin and traversal policies, `--binary`, `-a`, NUL detection before/after 64 KiB, summary modes, context, raw bytes and NUL patterns |
 
 Search exits with `0` when a match is selected, `1` when no match is selected,
 and `2` on an error. Output details depend on the selected mode: for example,
@@ -60,10 +62,38 @@ agree on this corpus. Both executable hashes agreed at the start and end.
 This establishes agreement on the tested cases; wider regex, filesystem and
 binary behavior remains part of the full goal.
 
+Suite version 4 adds 75 stream cases, for 249 deterministic and 200 randomized
+cases by default. These additions compare files and real stdin pipes under
+`--no-mmap`, including empty input, CRLF, NUL records, UTF-8/UTF-16 BOM decoding,
+malformed tails, count/quiet/max-count/only-matching/context modes, input over
+64 KiB, a long record, and UTF-8/UTF-16 scalars across a 64 KiB boundary. The new
+harness passed a ripgrep-versus-ripgrep self-check, and all 75 additions now
+agree with ripgrep in the saved suite version 5 run.
+
+Suite version 5 adds 50 binary cases. Its
+[streaming and binary report](evidence/streaming-differential.json) records
+499 agreements across 499 cases: 299 deterministic and 200 randomized.
+This includes the default mmap choice for a roughly 77 KiB explicit file with
+a late NUL on a nonmatching line, as well as pinned `--mmap` and `--no-mmap`
+versions. The CLI's Auto choice maps files of any size when there are at most
+ten paths and every path is an explicit file; directory traversal uses readers.
+The previous 498/499 result is retained in
+[streaming-differential-initial.json](evidence/streaming-differential-initial.json).
+The final report records matching executable hashes at both boundaries, with
+zgrep SHA-256 `07d1cedb00442cefd2eeb57b567fb9e12cf227db962c6060a2657d62e7f4cdae`.
+
+The new binary cases include short stdin supplied in one write, explicit files,
+directory traversal, `--binary`, count/quiet/file-list/without-match modes,
+before/after context, late NULs, filename suppression/NUL delimiters,
+`--no-messages`, raw `-a` bytes, multiline NUL patterns and flag precedence.
+See [binary-reference.md](binary-reference.md) for the reference's policy,
+callback and backend distinctions. These cases do not establish agreement for
+every short-read schedule on an arbitrarily timed binary pipe.
+
 More general ignore/glob syntax remains incomplete; see [ignore.md](ignore.md)
-for module boundaries and pending syntax. The differential suite tests binary
-input under `-a` and automatic BOM decoding, but does not establish parity for
-default binary diagnostics or arbitrary encoding selection. It also does not
+for module boundaries and pending syntax. Automatic BOM decoding and the listed
+binary cases are covered, while arbitrary encoding selection remains untested.
+The suite also does not
 yet cover symlink cycles, inaccessible paths, every output-mode precedence
 combination, or platform-specific filesystem behavior.
 
@@ -104,6 +134,75 @@ differences, and `2` for setup or execution errors. Failures include arguments,
 both exit statuses, stdout in readable and base64 forms, and stderr. Base64
 preserves NUL and arbitrary bytes. All temporary input files are removed after
 the run; the seed and case arguments make randomized failures reproducible.
+Stream cases provide bounded fixture bytes through `subprocess.run(input=...)`,
+which uses a pipe, and record stdin size and SHA-256. These fixtures are small;
+the large memory check below uses incremental production instead. The reference
+label for `-H` with stdin is the literal lowercase `<stdin>`.
+
+## Streaming memory and early exit
+
+```sh
+python3 tools/stream_memory.py --zgrep zig-out/bin/zgrep --rg rg \
+  --size-mib 256 --max-rss-mib 64 --output stream-memory.json
+```
+
+This Linux tool generates repeated matching records without keeping the entire
+input in Python memory. The producer retains at most a 64 KiB block and writes
+through a nonblocking pipe. Finite cases run `-a -c`, `-a -q`, and `-a -m 1 -c`
+under `--no-mmap`. Ripgrep's result is checked against the known generated row
+count before zgrep's stdout bytes and exit status are accepted. Stream size is
+rounded down to complete records after the optional BOM; actual bytes and rows
+are recorded.
+
+Two further cases keep supplying data through a slow infinite pipe. Both `-q`
+and `-m 1` must exit successfully before producer EOF within `--early-timeout`
+(default 5 seconds). A reader that waits for EOF times out. The script kills and
+reaps timed-out children, joins the producer thread, and reports bytes written,
+whether EOF was reached, elapsed time, and cleanup status. Finite invocations
+have a separate `--timeout`, default 30 seconds.
+
+`wait4` supplies peak RSS for each child, including process startup, independently
+of the Python parent's RSS. `--max-rss-mib` is an explicit optional measured RSS
+budget. `--limit-as-mib 64` can additionally apply a 64 MiB address-space limit to
+zgrep; it first checks a one-record invocation under that limit. A failed probe
+means the requested budget is not validated for that build, rather than proving
+a streaming regression. Address space and resident memory are different measures,
+so the script does not infer one from the other.
+
+Repeat `--encoding ascii --encoding utf-16-le --encoding utf-16-be` to check
+automatic BOM decoding with each wire format; ASCII is the default. `--scenario`
+selects case names, and `--build-label` records a caller-supplied description.
+Reports include executable hashes at both boundaries, UTC timestamps, host load,
+count verification and per-case raw memory/process/producer measurements. A
+successful ripgrep self-check validates the harness independently of zgrep.
+The [saved zgrep memory report](evidence/stream-memory.json) passed all 15 cases
+across ASCII, UTF-16 LE and UTF-16 BE at about 256 MiB per finite input, with an
+explicit 64 MiB RSS budget. Peak child RSS was about 24.32 MiB, including
+startup. Counts matched ripgrep, and all quiet/max-count cases exited before EOF;
+the slow infinite-pipe cases completed without timeout. Both executable hashes
+were unchanged. This report establishes the measured behavior for repeated short
+records and these modes. It did not apply `RLIMIT_AS` and does not establish a
+constant memory bound for arbitrary long records or multiline regexes.
+The memory and differential reports tested the same zgrep executable hash.
+The earlier successful memory run remains in
+[stream-memory-initial.json](evidence/stream-memory-initial.json).
+
+Useful library gates should verify the same properties below the CLI:
+
+- Inject a reader that counts refills and fails on an extra refill after the
+  first chunk contains a match and all requested after-context. Quiet and
+  max-count searches must finish without reading further or waiting for EOF.
+- Scan many MiB of short records with a fixed allocator budget of about 1 MiB.
+  Count/stats-only searches and small context windows should retain the current
+  record and necessary context, rather than all input.
+- Feed the same BOM and UTF-16 samples in 1-, 2-, 3- and 65536-byte chunks and
+  compare events, stats and decoded UTF-8 offsets with `searchSlice`, including
+  split surrogate pairs, malformed units, odd tails and split UTF-8 scalars.
+- Check records longer than 64 KiB followed by many short records. Memory may
+  scale with the longest live record and required context; this does not imply
+  a constant bound for a single arbitrarily long record.
+- Keep any `-U` fallback explicit. A multiline path that buffers all input does
+  not establish the bounded behavior of ordinary line-based streaming.
 
 ## Performance measurement
 

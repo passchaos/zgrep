@@ -8,7 +8,9 @@ pub const Options = struct {
     paths: std.ArrayList([]const u8) = .empty,
     globs: std.ArrayList([]const u8) = .empty,
     match: zgrep.MatchOptions = .{},
-    search: zgrep.SearchOptions = .{},
+    search: zgrep.SearchOptions = .{ .binary = .quit },
+    input: zgrep.input.Options = .{ .mmap = .auto },
+    binary_explicit: ?@FieldType(zgrep.SearchOptions, "binary") = null,
     walk: zgrep.walk.Options = .{},
     mode: enum { lines, count, count_matches, quiet, files_with, files_without, files } = .lines,
     filename: ?bool = null,
@@ -45,6 +47,29 @@ pub const Options = struct {
                 const split = std.mem.indexOfScalar(u8, arg, '=');
                 const name = arg[2..(split orelse arg.len)];
                 const inline_value = if (split) |i| arg[i + 1 ..] else null;
+                if (std.mem.eql(u8, name, "no-mmap")) {
+                    self.input.mmap = .never;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "mmap")) {
+                    self.input.mmap = .always;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "binary")) {
+                    self.search.binary = .convert;
+                    self.binary_explicit = .convert;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-binary") or std.mem.eql(u8, name, "no-text")) {
+                    self.search.binary = .quit;
+                    self.binary_explicit = null;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "text")) {
+                    self.search.binary = .text;
+                    self.binary_explicit = .text;
+                    continue;
+                }
                 if (std.mem.eql(u8, name, "help")) self.help = true else if (std.mem.eql(u8, name, "version")) self.version = true else if (std.mem.eql(u8, name, "fixed-strings")) self.match.fixed_strings = true else if (std.mem.eql(u8, name, "ignore-case")) {
                     self.match.case_insensitive = true;
                     self.match.smart_case = false;
@@ -109,9 +134,13 @@ pub const Options = struct {
                         'L' => self.walk.follow = true,
                         'h' => self.help = true,
                         'H' => self.filename = true,
+                        'I' => self.filename = false,
                         'o' => self.only_matching = true,
                         '0' => self.null_filename = true,
-                        'a' => self.search.binary = .text,
+                        'a' => {
+                            self.search.binary = .text;
+                            self.binary_explicit = .text;
+                        },
                         'U' => {
                             self.search.multiline = true;
                             self.match.multiline = true;
@@ -152,11 +181,20 @@ pub const Options = struct {
         }
         self.walk.globs = self.globs.items;
         if (self.search.crlf) self.search.terminator = '\n';
+        if (self.search.terminator == 0) {
+            self.search.binary = .text;
+            self.binary_explicit = .text;
+        }
         self.match.terminator = self.search.terminator;
+        self.match.banned_byte = if (self.search.binary == .text) null else 0;
         self.search.count_matches = self.mode == .count_matches;
         self.search.line_number = self.line_number or self.search.before_context > 0 or self.search.after_context > 0;
-        if (self.mode == .quiet or self.mode == .files_with or self.mode == .files_without) {
+        if (self.mode == .quiet or self.mode == .files_with) {
             self.search.max_count = @min(self.search.max_count orelse 1, 1);
+            self.search.before_context = 0;
+            self.search.after_context = 0;
+        }
+        if (self.mode == .files_without) {
             self.search.before_context = 0;
             self.search.after_context = 0;
         }

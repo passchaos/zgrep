@@ -4,43 +4,16 @@ const matcher_mod = @import("matcher.zig");
 const Matcher = matcher_mod.Matcher;
 const Span = matcher_mod.Span;
 
-pub const Options = struct {
-    before_context: usize = 0,
-    after_context: usize = 0,
-    invert: bool = false,
-    crlf: bool = false,
-    terminator: u8 = '\n',
-    binary: enum { quit, text } = .quit,
-    max_count: ?u64 = null,
-    count_matches: bool = false,
-    line_number: bool = true,
-    multiline: bool = false,
-};
-
-pub const Event = struct {
-    kind: enum { match, context, context_break },
-    bytes: []const u8 = "",
-    line_number: u64 = 0,
-    byte_offset: u64 = 0,
-    /// First match relative to bytes; absent for inverted and context lines.
-    span: ?Span = null,
-};
-
-pub const Sink = struct {
-    context: ?*anyopaque,
-    emit: *const fn (?*anyopaque, Event) anyerror!bool,
-};
-
-pub const Stats = struct {
-    matched_lines: u64 = 0,
-    /// Matches on the same line, including overlapping multi-line ranges,
-    /// form one group. This is ripgrep's -c and -m counting unit.
-    match_groups: u64 = 0,
-    matches: u64 = 0,
-    bytes_searched: u64 = 0,
-    binary_offset: ?u64 = null,
-    stopped: bool = false,
-};
+const types = @import("search/types.zig");
+pub const Options = types.Options;
+pub const ReaderOptions = types.ReaderOptions;
+pub const Event = types.Event;
+pub const Sink = types.Sink;
+pub const Stats = types.Stats;
+const State = @import("search/state.zig").State;
+test {
+    _ = @import("search/stream_tests.zig");
+}
 
 const Line = struct {
     start: usize,
@@ -60,31 +33,77 @@ pub const Searcher = struct {
 
     /// Open and decode a file (or '-' for stdin), then report borrowed events.
     pub fn searchPath(self: Searcher, io: std.Io, matcher: *Matcher, path: []const u8, input_options: @import("input.zig").Options, sink: ?Sink) !Stats {
-        var input = try @import("input.zig").Input.load(self.allocator, io, path, input_options);
-        defer input.deinit(self.allocator);
-        var decoded = try @import("encoding.zig").decode(self.allocator, input.bytes);
-        defer decoded.deinit(self.allocator);
-        return self.searchSlice(matcher, decoded.bytes, sink);
-    }
-
-    /// Search borrowed bytes. No per-match allocation; only before-context
-    /// needs a ring of line descriptors. A false sink result stops immediately.
-    pub fn searchSlice(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
-        var stats: Stats = .{};
-        if (self.options.binary == .quit and self.options.terminator != 0) {
-            if (std.mem.indexOfScalar(u8, input, 0)) |offset| {
-                stats.binary_offset = offset;
-                stats.bytes_searched = offset;
-                return stats;
+        const stdin = std.mem.eql(u8, path, "-");
+        const file = if (stdin) std.Io.File.stdin() else try std.Io.Dir.cwd().openFile(io, path, .{});
+        defer if (!stdin) file.close(io);
+        if (!stdin and input_options.max_line_bytes == null) {
+            if (try @import("input.zig").Input.mapFile(io, file, input_options)) |mapped| {
+                var input = mapped;
+                defer input.deinit(self.allocator);
+                // UTF-16 decoding allocates a whole output buffer on slices;
+                // keep normal UTF-16 file searches incremental instead.
+                const utf16 = std.mem.startsWith(u8, input.bytes, "\xff\xfe") or std.mem.startsWith(u8, input.bytes, "\xfe\xff");
+                if (self.options.multiline or !utf16) {
+                    var decoded = try @import("encoding.zig").decode(self.allocator, input.bytes);
+                    defer decoded.deinit(self.allocator);
+                    return self.searchSlice(matcher, decoded.bytes, sink);
+                }
             }
         }
-        if (self.options.max_count == 0 or input.len == 0) return stats;
-        if (!self.options.multiline and !self.options.invert and
-            self.options.before_context == 0 and self.options.after_context == 0 and
-            matcher.canSearchWhole(self.options.terminator))
-        {
-            return self.searchCandidates(matcher, input, sink);
+        var buffer: [64 * 1024]u8 = undefined;
+        var reader = file.readerStreaming(io, &buffer);
+        return self.searchReader(matcher, &reader.interface, .{ .buffer_size = input_options.buffer_size, .max_bytes = input_options.max_bytes, .max_line_bytes = input_options.max_line_bytes }, sink);
+    }
+
+    /// Incremental decoding and line search. Memory grows with one long line
+    /// and before-context, rather than with total input length. Multiline
+    /// matching needs the complete input, subject to max_bytes.
+    pub fn searchReader(self: Searcher, matcher: *Matcher, reader: *std.Io.Reader, reader_options: ReaderOptions, sink: ?Sink) !Stats {
+        if (self.options.max_count == 0) return .{};
+        if (self.options.multiline) {
+            const bytes = try reader.allocRemaining(self.allocator, reader_options.max_bytes);
+            defer self.allocator.free(bytes);
+            var decoded = try @import("encoding.zig").decode(self.allocator, bytes);
+            defer decoded.deinit(self.allocator);
+            return self.searchSlice(matcher, decoded.bytes, sink);
         }
+        return @import("search/stream.zig").run(self.allocator, self.options, matcher, reader, reader_options, sink);
+    }
+
+    /// Search borrowed bytes. Binary detection checks the first 64 KiB and
+    /// subsequent matched/context lines; convert leaves slice bytes untouched.
+    pub fn searchSlice(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
+        if (self.options.max_count == 0 or input.len == 0) return .{};
+        if (self.options.binary == .text) return self.searchSliceCore(matcher, input, sink);
+        var detector = BinarySink{ .options = self.options, .sink = sink };
+        if (std.mem.indexOfScalar(u8, input[0..@min(input.len, 64 * 1024)], self.options.binary_byte)) |offset| {
+            if (!try detector.notify(offset)) return .{ .binary_offset = offset, .stopped = detector.user_stopped };
+        }
+        var stats = try self.searchSliceCore(matcher, input, .{ .context = &detector, .emit = BinarySink.emit });
+        stats.binary_offset = detector.offset;
+        if (detector.quit) stats.stopped = detector.user_stopped;
+        if (detector.offset) |offset| stats.bytes_searched = @min(stats.bytes_searched, offset);
+        return stats;
+    }
+
+    fn searchSliceCore(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
+        if (!self.options.multiline) {
+            if (!self.options.invert and self.options.before_context == 0 and self.options.after_context == 0 and matcher.canSearchWhole(self.options.terminator)) return self.searchCandidates(matcher, input, sink);
+            var state = try State.init(self.allocator, self.options, sink, false);
+            defer state.deinit();
+            var offset: usize = 0;
+            while (offset < input.len and !state.done) {
+                const line = self.lineAt(input, offset, state.number);
+                try state.push(matcher, input[line.start..line.end], line.end > line.content_end and input[line.end - 1] == self.options.terminator);
+                offset = line.end;
+            }
+            return state.stats;
+        }
+        return self.searchMulti(matcher, input, sink);
+    }
+
+    fn searchMulti(self: Searcher, matcher: *Matcher, input: []const u8, sink: ?Sink) !Stats {
+        var stats: Stats = .{};
         const history = try self.allocator.alloc(Line, self.options.before_context);
         defer self.allocator.free(history);
         var history_count: usize = 0;
@@ -94,7 +113,7 @@ pub const Searcher = struct {
         var offset: usize = 0;
         var number: u64 = 1;
         var multi = MultiCursor{ .matcher = matcher, .input = input, .terminator = self.options.terminator };
-        var group: ?Group = if (self.options.multiline) try multi.next() else null;
+        var group = try multi.next();
         var accepted_end: usize = 0;
         while (offset < input.len) : (number += 1) {
             var line = self.lineAt(input, offset, number);
@@ -102,36 +121,14 @@ pub const Searcher = struct {
             const limit_reached = if (self.options.max_count) |limit| stats.match_groups >= limit else false;
             var found: ?Span = null;
             var occurrences: u64 = 0;
-            {
-                if (self.options.multiline) {
-                    while (group) |g| {
-                        if (g.end > line.start) break;
-                        group = try multi.next();
-                    }
-                    if (group) |g| {
-                        if (g.start < line.end) {
-                            found = .{ .start = @min(g.first.start -| line.start, content.len), .end = @min(g.first.end, line.content_end) -| line.start };
-                            if (g.start == line.start) occurrences = g.matches;
-                        }
-                    }
-                } else {
-                    found = try matcher.find(content, 0);
-                    if (found) |first| {
-                        occurrences = 1;
-                        if (self.options.count_matches) {
-                            var previous = first;
-                            var from = nextOffset(content, first);
-                            const terminated = line.end > line.content_end and input[line.end - 1] == self.options.terminator;
-                            while (from < content.len or (terminated and from == content.len)) {
-                                const span = try matcher.find(content, from) orelse break;
-                                // Rust iterators suppress an empty match immediately
-                                // following a nonempty match at the same offset.
-                                if (!(span.start == span.end and previous.end == span.start and previous.start != previous.end)) occurrences += 1;
-                                previous = span;
-                                from = nextOffset(content, span);
-                            }
-                        }
-                    }
+            while (group) |g| {
+                if (g.end > line.start) break;
+                group = try multi.next();
+            }
+            if (group) |g| {
+                if (g.start < line.end) {
+                    found = .{ .start = @min(g.first.start -| line.start, content.len), .end = @min(g.first.end, line.content_end) -| line.start };
+                    if (g.start == line.start) occurrences = g.matches;
                 }
             }
             line.span = found;
@@ -246,6 +243,41 @@ fn countByte(input: []const u8, byte: u8) u64 {
     return count;
 }
 
+const BinarySink = struct {
+    options: Options,
+    sink: ?Sink,
+    offset: ?u64 = null,
+    quit: bool = false,
+    user_stopped: bool = false,
+
+    fn notify(self: *BinarySink, offset: u64) !bool {
+        self.offset = offset;
+        if (self.sink) |sink| {
+            if (!try sink.emit(sink.context, .{ .kind = .binary, .byte_offset = offset })) {
+                self.user_stopped = true;
+                return false;
+            }
+        }
+        self.quit = self.options.binary == .quit;
+        return !self.quit;
+    }
+
+    fn emit(context: ?*anyopaque, event: Event) !bool {
+        const self: *BinarySink = @ptrCast(@alignCast(context.?));
+        if (self.offset == null and (event.kind == .match or event.kind == .context)) {
+            if (std.mem.indexOfScalar(u8, event.bytes, self.options.binary_byte)) |i| {
+                if (!try self.notify(event.byte_offset + i)) return false;
+            }
+        }
+        if (self.sink) |sink| {
+            const keep_going = try sink.emit(sink.context, event);
+            if (!keep_going) self.user_stopped = true;
+            return keep_going;
+        }
+        return true;
+    }
+};
+
 const Group = struct { start: usize, end: usize, first: Span, matches: u64 };
 
 /// Merge matches whose surrounding line ranges overlap. Keep just the next
@@ -349,7 +381,7 @@ test "search invert max count and occurrence counting" {
 test "search CRLF null terminator binary and empty buffers" {
     var matcher = try Matcher.init(std.testing.allocator, &.{"^hit$"}, .{});
     defer matcher.deinit();
-    const searcher = Searcher.init(std.testing.allocator, .{ .crlf = true });
+    const searcher = Searcher.init(std.testing.allocator, .{ .crlf = true, .binary = .quit });
     try std.testing.expectEqual(@as(u64, 2), (try searcher.searchSlice(&matcher, "hit\r\nhit", null)).matched_lines);
     try std.testing.expectEqual(@as(u64, 0), (try searcher.searchSlice(&matcher, "", null)).matched_lines);
     try std.testing.expectEqual(@as(?u64, 3), (try searcher.searchSlice(&matcher, "hit\x00x", null)).binary_offset);

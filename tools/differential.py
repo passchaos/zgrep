@@ -29,6 +29,7 @@ class Case:
     name: str
     args: tuple[str, ...]
     category: str = "deterministic"
+    input: bytes | None = None
 
 
 def executable(value: str) -> str:
@@ -303,6 +304,135 @@ def deterministic_cases(root: Path) -> list[Case]:
     return cases
 
 
+def stream_cases(root: Path) -> list[Case]:
+    """Exercise real pipes and explicit file reads with the same query options."""
+    write(root, "stream/large-line.txt", b"x" * 65534 + b"alpha" + b"y" * 131072 + b" alpha\nomega\n")
+    write(root, "stream/many-lines.txt", b"alpha beta\n" * 9000)
+    write(root, "stream/large-nul.dat", b"omega\0" * 12000 + b"alpha alpha\0last")
+    write(root, "stream/utf8-boundary.txt", b"x" * 65535 + "猫 alpha\n".encode())
+    for order in ("le", "be"):
+        marker = b"\xff\xfe" if order == "le" else b"\xfe\xff"
+        text = "x" * 32766 + "😀 alpha\n猫 alpha\n"
+        write(root, f"stream/utf16-{order}-boundary.txt", marker + text.encode(f"utf-16-{order}"))
+    variants = [
+        ("lf-prefixes", "lf.txt", ("-n", "-b", "--column", "alpha")),
+        ("lf-count", "lf.txt", ("-c", "alpha")),
+        ("lf-max-count", "lf.txt", ("-m", "1", "-c", "alpha")),
+        ("lf-quiet", "lf.txt", ("-q", "alpha")),
+        ("lf-only-matching", "lf.txt", ("-o", "-n", "-b", "--column", "alpha")),
+        ("lf-inverted-count", "lf.txt", ("-v", "-c", "alpha")),
+        ("lf-filename", "lf.txt", ("-H", "alpha")),
+        ("empty", "empty.txt", ("alpha",)),
+        ("no-final", "no-final.txt", ("-n", "-b", "--column", "alpha")),
+        ("crlf", "crlf.txt", ("--crlf", "-n", "-b", "--column", "alpha")),
+        ("null-records", "nul.dat", ("--null-data", "-n", "-b", "--column", "alpha")),
+        ("null-count", "nul.dat", ("--null-data", "--count-matches", "alpha")),
+        ("null-context", "nul.dat", ("--null-data", "-A", "1", "-n", "alpha")),
+        ("unicode", "unicode.txt", ("-i", "-w", "élan")),
+        ("utf8-bom", "bom/utf8.txt", ("-n", "-b", "--column", "alpha")),
+        ("utf8-malformed", "bom/utf8-malformed.txt", ("-a", "-n", "-b", "alpha")),
+        ("utf16-le", "bom/utf16-le.txt", ("-n", "-b", "--column", "alpha")),
+        ("utf16-be", "bom/utf16-be.txt", ("-n", "-b", "--column", "alpha")),
+        ("utf16-le-malformed", "bom/utf16-le-malformed.txt", ("--count-matches", "�")),
+        ("utf16-be-malformed", "bom/utf16-be-malformed.txt", ("-n", "-b", "�")),
+        ("utf16-high-odd", "bom/utf16-le-high-odd-tail.txt", ("--count-matches", "�")),
+        ("utf16-low-odd", "bom/utf16-be-low-odd-tail.txt", ("--count-matches", "�")),
+        ("utf16-empty", "bom/utf16-le-empty.txt", ("--count-matches", "")),
+        ("context", "context.txt", ("-C", "2", "-n", "-b", "--column", "alpha")),
+        ("max-after-context", "context.txt", ("-m", "1", "-A", "2", "-n", "alpha")),
+        ("large-line-occurrences", "stream/large-line.txt", ("-a", "-F", "-o", "-n", "-b", "--column", "alpha")),
+        ("large-line-count", "stream/large-line.txt", ("-a", "-c", "alpha")),
+        ("large-null-count", "stream/large-nul.dat", ("--null-data", "--count-matches", "alpha")),
+        ("many-lines-count", "stream/many-lines.txt", ("-c", "alpha")),
+        ("many-lines-max-count", "stream/many-lines.txt", ("-m", "1", "-c", "alpha")),
+        ("utf8-boundary", "stream/utf8-boundary.txt", ("-o", "-n", "-b", "--column", "猫")),
+        ("utf16-le-boundary", "stream/utf16-le-boundary.txt", ("-o", "-n", "-b", "--column", "😀")),
+        ("utf16-be-boundary", "stream/utf16-be-boundary.txt", ("-o", "-n", "-b", "--column", "😀")),
+        ("pattern-file", "lf.txt", ("-f", "patterns/no-final.txt")),
+        ("pattern-file-empty", "lf.txt", ("-f", "patterns/empty.txt")),
+        ("multiline", "multiline.txt", ("-U", "-o", "-n", "-b", "--column", r"alpha\nbeta")),
+    ]
+    cases = []
+    for name, path, options in variants:
+        cases.append(Case(f"stream-file-{name}", ("--no-mmap", *options, path)))
+        cases.append(Case(f"stream-stdin-{name}", ("--no-mmap", *options, "-"), input=(root / path).read_bytes()))
+    cases.append(Case("stream-stdin-implicit", ("--no-mmap", "-n", "-e", "alpha"), input=(root / "lf.txt").read_bytes()))
+    cases.append(Case("stream-stdin-implicit-filename", ("--no-mmap", "-H", "-e", "alpha"), input=(root / "lf.txt").read_bytes()))
+    cases.append(Case("stream-stdin-and-file", ("--no-mmap", "-H", "alpha", "-", "lf.txt"), input=(root / "lf.txt").read_bytes()))
+    return cases
+
+
+def binary_cases(root: Path) -> list[Case]:
+    """Keep late-NUL checks on files; short stdin payloads fit one pipe write."""
+    small = b"before\nalpha\0omega\nalpha\n"
+    late = b"alpha\n" + b"filler\n" * 11000 + b"after\0tail\nalpha\n"
+    write(root, "binary/explicit-small.dat", small)
+    write(root, "binary/implicit/small.dat", small)
+    write(root, "binary/nomatch.dat", b"before\nomega\0tail\n")
+    write(root, "binary/late.dat", late)
+    write(root, "binary/implicit-late/late.dat", late)
+    write(root, "binary/context.dat", b"head\nalpha\nctx-before\ndata\0tail\nctx-after\nalpha\nend\n")
+    write(root, "binary/raw.dat", b"\xffalpha\0omega\n\xfealpha\n")
+    write(root, "binary/multiline.dat", b"head\nalpha\nbeta\0omega\nend\n")
+    cases = []
+
+    def add(name: str, *args: str, input_data: bytes | None = None) -> None:
+        cases.append(Case(f"binary-{name}", tuple(args), input=input_data))
+
+    explicit, implicit = "binary/explicit-small.dat", "binary/implicit"
+    add("explicit-default", "alpha", explicit)
+    add("explicit-no-mmap", "--no-mmap", "alpha", explicit)
+    add("explicit-mmap", "--mmap", "alpha", explicit)
+    add("implicit-default", "alpha", implicit)
+    add("implicit-no-mmap", "--no-mmap", "alpha", implicit)
+    add("implicit-mmap", "--mmap", "alpha", implicit)
+    add("stdin-default", "alpha", "-", input_data=small)
+    add("stdin-no-mmap", "--no-mmap", "alpha", "-", input_data=small)
+    add("explicit-convert", "--binary", "alpha", explicit)
+    add("implicit-convert", "--binary", "alpha", implicit)
+    add("stdin-convert", "--binary", "alpha", "-", input_data=small)
+    add("explicit-convert-mmap", "--binary", "--mmap", "alpha", explicit)
+    add("explicit-count", "-c", "alpha", explicit)
+    add("explicit-convert-count", "--binary", "-c", "alpha", explicit)
+    add("implicit-count", "-c", "alpha", implicit)
+    add("implicit-convert-count", "--binary", "-c", "alpha", implicit)
+    add("stdin-count", "-c", "alpha", "-", input_data=small)
+    add("explicit-quiet", "-q", "alpha", explicit)
+    add("implicit-quiet", "-q", "alpha", implicit)
+    add("stdin-quiet", "-q", "alpha", "-", input_data=small)
+    add("explicit-list", "-l", "alpha", explicit)
+    add("implicit-list", "-l", "alpha", implicit)
+    add("explicit-convert-list-null", "--binary", "-l", "-0", "alpha", explicit)
+    add("explicit-without", "--files-without-match", "alpha", explicit)
+    add("implicit-without", "--files-without-match", "alpha", implicit)
+    add("nomatch-without-null", "--files-without-match", "-0", "alpha", "binary/nomatch.dat")
+    add("after-context", "-A", "2", "-n", "alpha", "binary/context.dat")
+    add("before-context", "-B", "2", "-n", "alpha", "binary/context.dat")
+    add("convert-context", "--binary", "-C", "2", "-n", "alpha", "binary/context.dat")
+    add("late-implicit", "--no-mmap", "alpha", "binary/implicit-late")
+    add("late-explicit-default", "alpha", "binary/late.dat")
+    add("late-explicit-default-count", "-c", "alpha", "binary/late.dat")
+    add("late-explicit-no-mmap", "--no-mmap", "alpha", "binary/late.dat")
+    add("late-explicit-mmap", "--mmap", "alpha", "binary/late.dat")
+    add("late-convert", "--binary", "--no-mmap", "alpha", "binary/late.dat")
+    add("late-implicit-count", "--no-mmap", "-c", "alpha", "binary/implicit-late")
+    add("late-implicit-quiet", "--no-mmap", "-q", "alpha", "binary/implicit-late")
+    add("late-implicit-without", "--no-mmap", "--files-without-match", "alpha", "binary/implicit-late")
+    add("late-explicit-count", "--no-mmap", "-c", "alpha", "binary/late.dat")
+    add("suppress-filename", "-I", "alpha", implicit)
+    add("null-filename-convert", "-0", "--binary", "alpha", implicit)
+    add("late-no-messages", "--no-mmap", "--no-messages", "alpha", "binary/implicit-late")
+    add("raw-text-bytes", "-a", "-n", "-b", "alpha", "binary/raw.dat")
+    add("multiline-raw-nul", "-a", "-U", "-n", "-b", r"alpha\nbeta\x00omega", "binary/multiline.dat")
+    add("nul-pattern-forbidden", r"\x00", explicit)
+    add("nul-pattern-convert-forbidden", "--binary", r"\x00", explicit)
+    add("nul-pattern-text", "-a", "-o", "-b", r"\x00", explicit)
+    add("nul-pattern-null-data", "-a", "-U", "--null-data", r"\x00", explicit)
+    add("text-then-convert", "-a", "--binary", "alpha", explicit)
+    add("convert-then-text", "--binary", "-a", "alpha", explicit)
+    return cases
+
+
 def randomized_cases(root: Path, seed: int, count: int) -> list[Case]:
     rng = random.Random(seed)
     words = ["alpha", "ALPHA", "Alpha", "beta", "needle", "NEEDLE", "omega",
@@ -361,14 +491,14 @@ def randomized_cases(root: Path, seed: int, count: int) -> list[Case]:
     return cases
 
 
-def run(command: list[str], cwd: Path, timeout: float) -> dict:
+def run(command: list[str], cwd: Path, timeout: float, input_data: bytes | None = None) -> dict:
     started = time.perf_counter()
     try:
         environment = dict(os.environ)
         environment.pop("RIPGREP_CONFIG_PATH", None)
         result = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=timeout, check=False,
-                                env=environment)
+                                env=environment, input=input_data)
         return {"returncode": result.returncode, "stdout": result.stdout,
                 "stderr": result.stderr, "seconds": time.perf_counter() - started,
                 "timed_out": False}
@@ -411,7 +541,7 @@ def main() -> int:
     if args.random_cases < 0 or args.timeout <= 0:
         parser.error("--random-cases must be nonnegative and --timeout must be positive")
     started = time.perf_counter()
-    report = {"schema_version": 1, "suite_version": 3, "kind": "zgrep-ripgrep-differential",
+    report = {"schema_version": 1, "suite_version": 5, "kind": "zgrep-ripgrep-differential",
               "started_at_utc": utc_now()}
     try:
         zgrep, rg = executable(args.zgrep), executable(args.rg)
@@ -427,7 +557,8 @@ def main() -> int:
                 versions[name] = {"returncode": version["returncode"],
                                   "stdout": version["stdout"].decode("utf-8", errors="backslashreplace"),
                                   "stderr": version["stderr"].decode("utf-8", errors="backslashreplace")}
-            cases = deterministic_cases(root) + randomized_cases(root, args.seed, args.random_cases)
+            cases = (deterministic_cases(root) + stream_cases(root) + binary_cases(root)
+                     + randomized_cases(root, args.seed, args.random_cases))
             if args.case:
                 cases = [case for case in cases if any(text in case.name for text in args.case)]
                 if not cases:
@@ -436,8 +567,8 @@ def main() -> int:
             results = []
             failures = []
             for case in cases:
-                reference = run([rg, *common, *case.args], root, args.timeout)
-                actual = run([zgrep, *common, *case.args], root, args.timeout)
+                reference = run([rg, *common, *case.args], root, args.timeout, case.input)
+                actual = run([zgrep, *common, *case.args], root, args.timeout, case.input)
                 passed = (not reference["timed_out"] and not actual["timed_out"]
                           and actual["returncode"] == reference["returncode"]
                           and actual["stdout"] == reference["stdout"])
@@ -445,6 +576,8 @@ def main() -> int:
                           "args": list(case.args), "passed": passed,
                           "rg": describe_result(reference, not passed),
                           "zgrep": describe_result(actual, not passed)}
+                if case.input is not None:
+                    record["stdin"] = {"bytes": len(case.input), "sha256": hashlib.sha256(case.input).hexdigest()}
                 results.append(record)
                 if not passed:
                     failures.append(record)
@@ -456,6 +589,8 @@ def main() -> int:
                       "summary": {"total": len(cases), "passed": len(cases) - len(failures),
                                   "failed": len(failures),
                                   "deterministic": sum(c.category == "deterministic" for c in cases),
+                                  "stream": sum(c.name.startswith("stream-") for c in cases),
+                                  "binary": sum(c.name.startswith("binary-") for c in cases),
                                   "randomized": sum(c.category == "randomized" for c in cases),
                                   "seconds": time.perf_counter() - started},
                       "failures": failures, "cases": results})

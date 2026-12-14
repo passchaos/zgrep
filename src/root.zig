@@ -8,6 +8,7 @@ pub const Span = matcher.Span;
 pub const searcher = @import("searcher.zig");
 pub const Searcher = searcher.Searcher;
 pub const SearchOptions = searcher.Options;
+pub const ReaderOptions = searcher.ReaderOptions;
 pub const Sink = searcher.Sink;
 pub const Event = searcher.Event;
 pub const Stats = searcher.Stats;
@@ -17,6 +18,7 @@ pub const walk = @import("walk.zig");
 pub const encoding = @import("encoding.zig");
 pub const input = @import("input.zig");
 pub const Input = input.Input;
+pub const stream_decoder = @import("stream_decoder.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

@@ -1,0 +1,31 @@
+{
+  "zig": "0.16.0",
+  "optimize": "ReleaseFast",
+  "target": "native",
+  "library_tests": {
+    "Debug": 59,
+    "ReleaseFast": 59
+  },
+  "differential": {
+    "total": 499,
+    "passed": 499,
+    "failed": 0,
+    "deterministic": 299,
+    "stream": 75,
+    "binary": 51,
+    "randomized": 200,
+    "seconds": 1.358519681962207
+  },
+  "stream_memory": {
+    "total": 15,
+    "passed": 15,
+    "failed": 0
+  },
+  "peak_rss_mib": 24.31640625,
+  "rss_limit_mib": 64,
+  "benchmark_samples": 7,
+  "benchmark_success": true,
+  "binary_sha256": "07d1cedb00442cefd2eeb57b567fb9e12cf227db962c6060a2657d62e7f4cdae",
+  "binary_integrity_verified": true,
+  "goal_complete": false
+}

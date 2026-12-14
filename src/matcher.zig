@@ -15,6 +15,9 @@ pub const Options = struct {
     dotall: bool = false,
     crlf: bool = false,
     terminator: u8 = '\n',
+    /// An ASCII byte forbidden as a literal/singleton consuming atom. This
+    /// remains active in multiline mode and is independent of terminators.
+    banned_byte: ?u8 = null,
 };
 
 pub const Span = struct { start: usize, end: usize };
@@ -57,6 +60,9 @@ pub const Matcher = struct {
     /// No patterns means no matches. An empty pattern matches an empty span.
     pub fn init(allocator: std.mem.Allocator, patterns: []const []const u8, options: Options) !Matcher {
         if (options.terminator >= 128) return error.InvalidLineTerminator;
+        if (options.banned_byte) |byte| {
+            if (byte >= 128) return error.InvalidBannedByte;
+        }
         var self: Matcher = .{ .allocator = allocator, .options = options, .entries = try allocator.alloc(Entry, patterns.len) };
         var initialized: usize = 0;
         errdefer {
@@ -75,9 +81,12 @@ pub const Matcher = struct {
             }
         }
         for (patterns, 0..) |pattern, index| {
-            if (!options.multiline and (options.fixed_strings or plainLiteral(pattern))) {
+            if (options.fixed_strings or plainLiteral(pattern)) {
                 for (pattern) |byte| {
-                    if (bannedRune(byte, options)) return error.LineTerminatorInPattern;
+                    if (options.banned_byte) |banned| {
+                        if (byte == banned) return error.BannedByteInPattern;
+                    }
+                    if (!options.multiline and lineBan(options).matches(byte)) return error.LineTerminatorInPattern;
                 }
             }
             // Unicode folding can match an ASCII letter with a non-ASCII
@@ -179,6 +188,7 @@ pub const Matcher = struct {
         if (self.options.whole_line) try source.appendSlice(self.allocator, ")$");
         var regex = try regexz.Regex.init(self.allocator, source.items, .{ .unicode_perl_classes = self.options.unicode, .dollar_endonly = true });
         errdefer regex.deinit();
+        if (self.options.banned_byte) |byte| try checkBannedByte(self.allocator, regex.program, byte);
         if (!self.options.multiline) try checkLineTerminator(self.allocator, regex.program, self.options);
         if (regex.program.ucp_word != null) {
             if (self.word_set == null) self.word_set = try makeWordSet(self.allocator);
@@ -252,17 +262,26 @@ fn makeWordSet(allocator: std.mem.Allocator) !regexz.model.Set {
     return error.UnsupportedRegexFeature;
 }
 
-fn bannedRune(rune: u21, options: Options) bool {
+const Ban = struct {
+    first: u8,
+    second: ?u8 = null,
+
+    fn matches(self: Ban, rune: u21) bool {
+        return rune == self.first or (if (self.second) |second| rune == second else false);
+    }
+};
+
+fn lineBan(options: Options) Ban {
     // CRLF mode takes precedence over a byte terminator, as in ripgrep.
-    return if (options.crlf) rune == '\r' or rune == '\n' else rune == options.terminator;
+    return if (options.crlf) .{ .first = '\r', .second = '\n' } else .{ .first = options.terminator };
 }
 
-fn setOnlyBanned(set: regexz.model.Set, options: Options) bool {
+fn setOnlyBanned(set: regexz.model.Set, ban: Ban) bool {
     if (set.ranges.len == 0) return false;
     for (set.ranges) |range| {
         var rune: u21 = range.first;
         while (true) : (rune += 1) {
-            if (!bannedRune(rune, options)) return false;
+            if (!ban.matches(rune)) return false;
             if (rune == range.last) break;
         }
     }
@@ -278,26 +297,26 @@ const ClassAlternation = struct {
 
 /// Rust HIR merges an alternation made entirely of character classes into a
 /// single class. Preserve that rule: `\n|a` is allowed, `\n|ab` is rejected.
-fn collectClassAlternation(allocator: std.mem.Allocator, instructions: []const regexz.model.Instruction, index: usize, options: Options, summary: *ClassAlternation) std.mem.Allocator.Error!bool {
+fn collectClassAlternation(allocator: std.mem.Allocator, instructions: []const regexz.model.Instruction, index: usize, ban: Ban, summary: *ClassAlternation) std.mem.Allocator.Error!bool {
     const next: usize = switch (instructions[index]) {
         .split => |split| {
             if (!split.alternation) return false;
-            return try collectClassAlternation(allocator, instructions, split.left, options, summary) and
-                try collectClassAlternation(allocator, instructions, split.right, options, summary);
+            return try collectClassAlternation(allocator, instructions, split.left, ban, summary) and
+                try collectClassAlternation(allocator, instructions, split.right, ban, summary);
         },
         .literal_byte => |literal| blk: {
-            summary.has_allowed = summary.has_allowed or !bannedRune(literal.value, options);
-            summary.has_banned = summary.has_banned or bannedRune(literal.value, options);
+            summary.has_allowed = summary.has_allowed or !ban.matches(literal.value);
+            summary.has_banned = summary.has_banned or ban.matches(literal.value);
             break :blk literal.next;
         },
         .literal_rune => |literal| blk: {
-            summary.has_allowed = summary.has_allowed or !bannedRune(literal.value, options);
-            summary.has_banned = summary.has_banned or bannedRune(literal.value, options);
+            summary.has_allowed = summary.has_allowed or !ban.matches(literal.value);
+            summary.has_banned = summary.has_banned or ban.matches(literal.value);
             break :blk literal.next;
         },
         .consume => |consume| blk: {
-            summary.has_allowed = summary.has_allowed or (consume.set.ranges.len != 0 and !setOnlyBanned(consume.set, options));
-            summary.has_banned = summary.has_banned or setOnlyBanned(consume.set, options);
+            summary.has_allowed = summary.has_allowed or (consume.set.ranges.len != 0 and !setOnlyBanned(consume.set, ban));
+            summary.has_banned = summary.has_banned or setOnlyBanned(consume.set, ban);
             break :blk consume.next;
         },
         else => return false,
@@ -312,6 +331,17 @@ fn collectClassAlternation(allocator: std.mem.Allocator, instructions: []const r
 /// Check decoded consuming atoms, so hex/Unicode escapes and singleton
 /// nested classes have the same behavior as literal line terminators.
 fn checkLineTerminator(allocator: std.mem.Allocator, program: regexz.Program, options: Options) !void {
+    checkBan(allocator, program, lineBan(options)) catch |err| {
+        if (err == error.BannedByteInPattern) return error.LineTerminatorInPattern;
+        return err;
+    };
+}
+
+fn checkBannedByte(allocator: std.mem.Allocator, program: regexz.Program, byte: u8) !void {
+    try checkBan(allocator, program, .{ .first = byte });
+}
+
+fn checkBan(allocator: std.mem.Allocator, program: regexz.Program, ban: Ban) !void {
     const instructions = program.instructions;
     const joined = try allocator.alloc(bool, instructions.len);
     defer allocator.free(joined);
@@ -334,21 +364,21 @@ fn checkLineTerminator(allocator: std.mem.Allocator, program: regexz.Program, op
         summary.has_allowed = false;
         summary.has_banned = false;
         summary.leaves.clearRetainingCapacity();
-        if (try collectClassAlternation(allocator, instructions, index, options, &summary)) {
-            if (!summary.has_allowed and summary.has_banned) return error.LineTerminatorInPattern;
+        if (try collectClassAlternation(allocator, instructions, index, ban, &summary)) {
+            if (!summary.has_allowed and summary.has_banned) return error.BannedByteInPattern;
             for (summary.leaves.items) |leaf| joined[leaf] = true;
         }
     }
     for (instructions, 0..) |instruction, index| {
         if (joined[index]) continue;
         const banned = switch (instruction) {
-            .literal_byte => |literal| bannedRune(literal.value, options),
-            .literal_rune => |literal| bannedRune(literal.value, options),
-            .consume => |consume| setOnlyBanned(consume.set, options),
-            .star => |star| setOnlyBanned(star.set, options),
+            .literal_byte => |literal| ban.matches(literal.value),
+            .literal_rune => |literal| ban.matches(literal.value),
+            .consume => |consume| setOnlyBanned(consume.set, ban),
+            .star => |star| setOnlyBanned(star.set, ban),
             else => false,
         };
-        if (banned) return error.LineTerminatorInPattern;
+        if (banned) return error.BannedByteInPattern;
     }
 }
 
@@ -635,4 +665,26 @@ test "NUL terminators ban literal NUL and configure line anchors" {
     try expectSpan(&.{"^b$"}, .{ .terminator = 0 }, "a\x00b\x00", 0, .{ .start = 2, .end = 3 });
     try expectSpan(&.{"b"}, .{ .terminator = 0, .whole_line = true }, "a\x00b\x00", 0, .{ .start = 2, .end = 3 });
     try expectSpan(&.{"a\\x00b"}, .{ .terminator = 0, .multiline = true }, "a\x00b", 0, .{ .start = 0, .end = 3 });
+}
+
+test "banned binary bytes reject literals and singleton classes in every mode" {
+    for ([_][]const u8{ "\\x00", "a\\x00b", "[\\x00]", "[^[^\\x00]]", "\\x00|ab" }) |pattern| {
+        for ([_]bool{ false, true }) |multiline| {
+            try std.testing.expectError(error.BannedByteInPattern, Matcher.init(std.testing.allocator, &.{pattern}, .{ .banned_byte = 0, .multiline = multiline }));
+        }
+    }
+    try std.testing.expectError(error.BannedByteInPattern, Matcher.init(std.testing.allocator, &.{"a\x00b"}, .{ .fixed_strings = true, .banned_byte = 0, .multiline = true }));
+    try expectSpan(&.{"a\x00b"}, .{ .fixed_strings = true, .multiline = true }, "a\x00b", 0, .{ .start = 0, .end = 3 });
+    try expectSpan(&.{"\\x00"}, .{ .multiline = true }, "\x00", 0, .{ .start = 0, .end = 1 });
+}
+
+test "binary-byte bans preserve multi-character classes and stay independent of terminators" {
+    try expectSpan(&.{"\\x00|a"}, .{ .banned_byte = 0 }, "a", 0, .{ .start = 0, .end = 1 });
+    try expectSpan(&.{"[\\x00a]"}, .{ .banned_byte = 0 }, "a", 0, .{ .start = 0, .end = 1 });
+    try expectSpan(&.{"[^\\x00]"}, .{ .banned_byte = 0 }, "a", 0, .{ .start = 0, .end = 1 });
+    // Each independent check sees a two-character class. Combining NUL and
+    // LF into one exclusion set would incorrectly reject this pattern.
+    var matcher = try Matcher.init(std.testing.allocator, &.{"[\\n\\x00]"}, .{ .banned_byte = 0 });
+    defer matcher.deinit();
+    try std.testing.expect((try matcher.find("a", 0)) == null);
 }

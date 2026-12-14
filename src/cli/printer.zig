@@ -13,9 +13,18 @@ pub const Printer = struct {
     input: []const u8 = "",
     next_match_offset: usize = 0,
     previous_match: ?zgrep.Span = null,
+    match_count: u64 = 0,
+    binary_offset: ?u64 = null,
+    binary_policy: @FieldType(zgrep.SearchOptions, "binary") = .quit,
 
     pub fn emit(context: ?*anyopaque, event: zgrep.Event) !bool {
         const self: *Printer = @ptrCast(@alignCast(context.?));
+        if (event.kind == .binary) {
+            self.binary_offset = event.byte_offset;
+            return true;
+        }
+        if (event.kind == .match) self.match_count += 1;
+        if (self.binary_offset != null) return event.kind == .context_break;
         if (event.kind == .context_break) {
             if (self.options.search.before_context > 0 or self.options.search.after_context > 0) {
                 try self.writer.writeAll("--");
@@ -74,6 +83,18 @@ pub const Printer = struct {
     pub fn lineTerminator(self: *Printer) !void {
         if (self.options.search.crlf and self.options.search.terminator == '\n') try self.writer.writeByte('\r');
         try self.writer.writeByte(self.options.search.terminator);
+    }
+
+    pub fn finishBinary(self: *Printer, offset: ?u64) !void {
+        const binary_offset = offset orelse return;
+        if (self.match_count == 0) return;
+        if (self.filename) {
+            try self.writer.writeAll(self.path);
+            try self.writer.writeAll(": ");
+        }
+        if (self.binary_policy == .quit) try self.writer.writeAll("WARNING: stopped searching binary file after match") else try self.writer.writeAll("binary file matches");
+        try self.writer.print(" (found \"\\0\" byte around offset {d})\n", .{binary_offset});
+        self.emitted = true;
     }
 
     fn multilineOnlyMatching(self: *Printer, event: zgrep.Event) !void {

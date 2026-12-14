@@ -61,6 +61,19 @@ fn run(init: std.process.Init) !u8 {
     }
     var files = try zgrep.walk.collect(allocator, init.io, options.paths.items, options.walk);
     defer files.deinit();
+    var input_options = options.input;
+    if (input_options.mmap == .auto) {
+        var map_files = options.paths.items.len <= 10;
+        for (options.paths.items) |path| {
+            if (std.mem.eql(u8, path, "-")) continue;
+            const stat = std.Io.Dir.cwd().statFile(init.io, path, .{}) catch {
+                map_files = false;
+                continue;
+            };
+            if (stat.kind != .file) map_files = false;
+        }
+        input_options.mmap = if (map_files) .always else .never;
+    }
     var any_error = files.issues.items.len > 0;
     if (!options.no_messages) {
         for (files.issues.items) |issue| try diagnostic(init.io, issue.path, issue.err);
@@ -75,30 +88,48 @@ fn run(init: std.process.Init) !u8 {
     }
     var matcher = try zgrep.Matcher.init(init.gpa, options.patterns.items, options.match);
     defer matcher.deinit();
-    const searcher = zgrep.Searcher.init(init.gpa, options.search);
     var any_match = false;
     var previous_output = false;
     for (files.paths.items) |path| {
-        // File data uses the general allocator so searching many files does
-        // not retain all input bytes in the command's argument arena.
-        var input = zgrep.Input.load(init.gpa, init.io, path, .{}) catch |err| {
-            any_error = true;
-            if (!options.no_messages) {
-                try diagnostic(init.io, path, err);
+        var search_options = options.search;
+        if (options.binary_explicit == null and search_options.binary != .text) {
+            var explicit = std.mem.eql(u8, path, "-");
+            for (options.paths.items) |root| {
+                if (std.mem.eql(u8, root, path)) explicit = true;
             }
-            continue;
-        };
-        defer input.deinit(init.gpa);
-        var decoded = try zgrep.encoding.decode(init.gpa, input.bytes);
-        defer decoded.deinit(init.gpa);
-        var printer: Printer = .{ .writer = writer, .options = &options, .path = if (std.mem.eql(u8, path, "-")) "<stdin>" else path, .filename = filename, .matcher = &matcher, .input = decoded.bytes };
+            search_options.binary = if (explicit) .convert else .quit;
+        }
+        const searcher = zgrep.Searcher.init(init.gpa, search_options);
+        var printer: Printer = .{ .writer = writer, .options = &options, .path = if (std.mem.eql(u8, path, "-")) "<stdin>" else path, .filename = filename, .matcher = &matcher, .binary_policy = search_options.binary };
         printer.inter_file_break = previous_output and (options.search.before_context > 0 or options.search.after_context > 0);
         const sink: ?zgrep.Sink = if (options.mode == .lines) .{ .context = &printer, .emit = Printer.emit } else null;
-        const stats = try searcher.searchSlice(&matcher, decoded.bytes, sink);
-        const matched = if (options.search.max_count == 0) false else if (options.mode == .files_without) stats.matched_lines == 0 else stats.matched_lines > 0;
+        var stats: zgrep.Stats = undefined;
+        if (search_options.multiline) {
+            // Multiline only-matching needs the full borrowed input for replay.
+            var input = zgrep.Input.load(init.gpa, init.io, path, input_options) catch |err| {
+                any_error = true;
+                if (!options.no_messages) try diagnostic(init.io, path, err);
+                continue;
+            };
+            defer input.deinit(init.gpa);
+            var decoded = try zgrep.encoding.decode(init.gpa, input.bytes);
+            defer decoded.deinit(init.gpa);
+            printer.input = decoded.bytes;
+            stats = try searcher.searchSlice(&matcher, decoded.bytes, sink);
+        } else {
+            stats = searcher.searchPath(init.io, &matcher, path, input_options, sink) catch |err| {
+                any_error = true;
+                if (!options.no_messages) try diagnostic(init.io, path, err);
+                continue;
+            };
+        }
+        const binary_quit = search_options.binary == .quit and stats.binary_offset != null;
+        const official_count = if (options.mode == .lines) printer.match_count else if (binary_quit) @as(u64, 0) else stats.match_groups;
+        const matched = if (options.search.max_count == 0) false else if (options.mode == .files_without) official_count == 0 else official_count > 0;
+        if (options.mode == .lines) try printer.finishBinary(stats.binary_offset);
         any_match = any_match or matched;
         switch (options.mode) {
-            .count, .count_matches => if (stats.matched_lines > 0) {
+            .count, .count_matches => if (!binary_quit and stats.matched_lines > 0) {
                 if (filename) {
                     try writer.writeAll(printer.path);
                     try writer.writeByte(if (options.null_filename) 0 else ':');
@@ -106,7 +137,7 @@ fn run(init: std.process.Init) !u8 {
                 try writer.print("{d}", .{if (options.mode == .count) stats.match_groups else stats.matches});
                 try printer.lineTerminator();
             },
-            .files_with, .files_without => if (matched) {
+            .files_with, .files_without => if (!binary_quit and matched) {
                 try writer.writeAll(printer.path);
                 if (options.null_filename) try writer.writeByte(0) else try printer.lineTerminator();
             },
