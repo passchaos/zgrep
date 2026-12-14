@@ -1,0 +1,129 @@
+const std = @import("std");
+const zgrep = @import("zgrep");
+const Options = @import("options.zig").Options;
+const Printer = @import("printer.zig").Printer;
+
+pub fn main(init: std.process.Init) void {
+    const status = run(init) catch |err| blk: {
+        var buffer: [1024]u8 = undefined;
+        const message = std.fmt.bufPrint(&buffer, "zgrep: {s}\n", .{@errorName(err)}) catch "zgrep: error\n";
+        std.Io.File.stderr().writeStreamingAll(init.io, message) catch {};
+        break :blk @as(u8, 2);
+    };
+    std.process.exit(status);
+}
+
+fn run(init: std.process.Init) !u8 {
+    var arena = std.heap.ArenaAllocator.init(init.gpa);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
+    defer args.deinit();
+    _ = args.next();
+    var options = Options.init(allocator);
+    defer options.deinit();
+    try options.parse(&args);
+    var output_buffer: [64 * 1024]u8 = undefined;
+    var output = std.Io.File.stdout().writerStreaming(init.io, &output_buffer);
+    const writer = &output.interface;
+    if (options.help) {
+        try writer.writeAll("Usage: zgrep [OPTIONS] PATTERN [PATH ...]\n\n-F fixed strings, -i ignore case, -S smart case, -w words, -x whole lines\n-n line numbers, -b byte offsets, --column, -o only matches\n-c count lines, --count-matches, -q quiet, -l files with matches\n-A/-B/-C NUM context, -m NUM max count, -v invert\n-e PATTERN, -f FILE, -g GLOB, --hidden, --no-ignore, --files\n-a search binary as text, --crlf, --null-data, -U multiline\n");
+        try writer.flush();
+        return 0;
+    }
+    if (options.version) {
+        try writer.writeAll("zgrep 0.1.0 (Zig 0.16)\n");
+        try writer.flush();
+        return 0;
+    }
+    for (options.pattern_files.items) |path| {
+        const data = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .unlimited);
+        if (data.len != 0) {
+            var lines = std.mem.splitScalar(u8, data, '\n');
+            while (lines.next()) |line| {
+                if (line.len == 0 and lines.index == null and data[data.len - 1] == '\n') break;
+                try options.patterns.append(allocator, std.mem.trimEnd(u8, line, "\r"));
+            }
+        }
+    }
+    if (options.mode != .files and options.patterns.items.len == 0 and options.pattern_files.items.len == 0) return error.MissingPattern;
+    if (options.paths.items.len == 0) {
+        const stdin_tty = try std.Io.File.stdin().isTty(init.io);
+        try options.paths.append(allocator, if (stdin_tty or options.mode == .files) "." else "-");
+    }
+    var filename = options.filename orelse (options.paths.items.len > 1);
+    if (options.filename == null) {
+        for (options.paths.items) |path| {
+            if (std.mem.eql(u8, path, "-")) continue;
+            const stat = std.Io.Dir.cwd().statFile(init.io, path, .{}) catch continue;
+            if (stat.kind == .directory) filename = true;
+        }
+    }
+    var files = try zgrep.walk.collect(allocator, init.io, options.paths.items, options.walk);
+    defer files.deinit();
+    var any_error = files.issues.items.len > 0;
+    if (!options.no_messages) {
+        for (files.issues.items) |issue| try diagnostic(init.io, issue.path, issue.err);
+    }
+    if (options.mode == .files) {
+        for (files.paths.items) |path| {
+            try writer.writeAll(path);
+            try writer.writeByte(if (options.null_filename) 0 else '\n');
+        }
+        try writer.flush();
+        return if (any_error) 2 else if (files.paths.items.len == 0) 1 else 0;
+    }
+    var matcher = try zgrep.Matcher.init(init.gpa, options.patterns.items, options.match);
+    defer matcher.deinit();
+    const searcher = zgrep.Searcher.init(init.gpa, options.search);
+    var any_match = false;
+    var previous_output = false;
+    for (files.paths.items) |path| {
+        // File data uses the general allocator so searching many files does
+        // not retain all input bytes in the command's argument arena.
+        var input = zgrep.Input.load(init.gpa, init.io, path, .{}) catch |err| {
+            any_error = true;
+            if (!options.no_messages) {
+                try diagnostic(init.io, path, err);
+            }
+            continue;
+        };
+        defer input.deinit(init.gpa);
+        var decoded = try zgrep.encoding.decode(init.gpa, input.bytes);
+        defer decoded.deinit(init.gpa);
+        var printer: Printer = .{ .writer = writer, .options = &options, .path = if (std.mem.eql(u8, path, "-")) "<stdin>" else path, .filename = filename, .matcher = &matcher, .input = decoded.bytes };
+        printer.inter_file_break = previous_output and (options.search.before_context > 0 or options.search.after_context > 0);
+        const sink: ?zgrep.Sink = if (options.mode == .lines) .{ .context = &printer, .emit = Printer.emit } else null;
+        const stats = try searcher.searchSlice(&matcher, decoded.bytes, sink);
+        const matched = if (options.search.max_count == 0) false else if (options.mode == .files_without) stats.matched_lines == 0 else stats.matched_lines > 0;
+        any_match = any_match or matched;
+        switch (options.mode) {
+            .count, .count_matches => if (stats.matched_lines > 0) {
+                if (filename) {
+                    try writer.writeAll(printer.path);
+                    try writer.writeByte(if (options.null_filename) 0 else ':');
+                }
+                try writer.print("{d}", .{if (options.mode == .count) stats.match_groups else stats.matches});
+                try printer.lineTerminator();
+            },
+            .files_with, .files_without => if (matched) {
+                try writer.writeAll(printer.path);
+                if (options.null_filename) try writer.writeByte(0) else try printer.lineTerminator();
+            },
+            .quiet => if (matched) {
+                try writer.flush();
+                return 0;
+            },
+            else => {},
+        }
+        previous_output = previous_output or printer.emitted;
+    }
+    try writer.flush();
+    return if (any_error) 2 else if (any_match) 0 else 1;
+}
+
+fn diagnostic(io: std.Io, path: []const u8, err: anyerror) !void {
+    var buffer: [4096]u8 = undefined;
+    const message = std.fmt.bufPrint(&buffer, "zgrep: {s}: {s}\n", .{ path, @errorName(err) }) catch "zgrep: I/O error\n";
+    try std.Io.File.stderr().writeStreamingAll(io, message);
+}

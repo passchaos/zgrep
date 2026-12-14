@@ -1,0 +1,171 @@
+const std = @import("std");
+const zgrep = @import("zgrep");
+
+pub const Options = struct {
+    allocator: std.mem.Allocator,
+    patterns: std.ArrayList([]const u8) = .empty,
+    pattern_files: std.ArrayList([]const u8) = .empty,
+    paths: std.ArrayList([]const u8) = .empty,
+    globs: std.ArrayList([]const u8) = .empty,
+    match: zgrep.MatchOptions = .{},
+    search: zgrep.SearchOptions = .{},
+    walk: zgrep.walk.Options = .{},
+    mode: enum { lines, count, count_matches, quiet, files_with, files_without, files } = .lines,
+    filename: ?bool = null,
+    line_number: bool = false,
+    byte_offset: bool = false,
+    column: bool = false,
+    only_matching: bool = false,
+    null_filename: bool = false,
+    no_messages: bool = false,
+    help: bool = false,
+    version: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator) Options {
+        return .{ .allocator = allocator };
+    }
+    pub fn deinit(self: *Options) void {
+        self.patterns.deinit(self.allocator);
+        self.pattern_files.deinit(self.allocator);
+        self.paths.deinit(self.allocator);
+        self.globs.deinit(self.allocator);
+    }
+    pub fn addPattern(self: *Options, pattern: []const u8) !void {
+        try self.patterns.append(self.allocator, pattern);
+    }
+    pub fn parse(self: *Options, args: *std.process.Args.Iterator) !void {
+        var positional = false;
+        var explicit_patterns = false;
+        while (args.next()) |arg| {
+            if (!positional and std.mem.eql(u8, arg, "--")) {
+                positional = true;
+                continue;
+            }
+            if (!positional and std.mem.startsWith(u8, arg, "--")) {
+                const split = std.mem.indexOfScalar(u8, arg, '=');
+                const name = arg[2..(split orelse arg.len)];
+                const inline_value = if (split) |i| arg[i + 1 ..] else null;
+                if (std.mem.eql(u8, name, "help")) self.help = true else if (std.mem.eql(u8, name, "version")) self.version = true else if (std.mem.eql(u8, name, "fixed-strings")) self.match.fixed_strings = true else if (std.mem.eql(u8, name, "ignore-case")) {
+                    self.match.case_insensitive = true;
+                    self.match.smart_case = false;
+                } else if (std.mem.eql(u8, name, "case-sensitive")) {
+                    self.match.case_insensitive = false;
+                    self.match.smart_case = false;
+                } else if (std.mem.eql(u8, name, "smart-case")) {
+                    self.match.case_insensitive = false;
+                    self.match.smart_case = true;
+                } else if (std.mem.eql(u8, name, "word-regexp")) self.match.word = true else if (std.mem.eql(u8, name, "line-regexp")) self.match.whole_line = true else if (std.mem.eql(u8, name, "invert-match")) self.search.invert = true else if (std.mem.eql(u8, name, "line-number")) self.line_number = true else if (std.mem.eql(u8, name, "no-line-number")) self.line_number = false else if (std.mem.eql(u8, name, "byte-offset")) self.byte_offset = true else if (std.mem.eql(u8, name, "column")) {
+                    self.column = true;
+                    self.line_number = true;
+                } else if (std.mem.eql(u8, name, "count")) self.mode = .count else if (std.mem.eql(u8, name, "count-matches")) self.mode = .count_matches else if (std.mem.eql(u8, name, "quiet")) self.mode = .quiet else if (std.mem.eql(u8, name, "files-with-matches")) self.mode = .files_with else if (std.mem.eql(u8, name, "files-without-match")) self.mode = .files_without else if (std.mem.eql(u8, name, "files")) self.mode = .files else if (std.mem.eql(u8, name, "with-filename")) self.filename = true else if (std.mem.eql(u8, name, "no-filename")) self.filename = false else if (std.mem.eql(u8, name, "only-matching")) self.only_matching = true else if (std.mem.eql(u8, name, "null")) self.null_filename = true else if (std.mem.eql(u8, name, "hidden")) self.walk.hidden = true else if (std.mem.eql(u8, name, "no-ignore")) self.walk.no_ignore = true else if (std.mem.eql(u8, name, "follow")) self.walk.follow = true else if (std.mem.eql(u8, name, "text")) self.search.binary = .text else if (std.mem.eql(u8, name, "crlf")) {
+                    self.search.crlf = true;
+                    self.match.crlf = true;
+                } else if (std.mem.eql(u8, name, "null-data")) self.search.terminator = 0 else if (std.mem.eql(u8, name, "multiline")) {
+                    self.match.multiline = true;
+                    self.search.multiline = true;
+                } else if (std.mem.eql(u8, name, "multiline-dotall")) self.match.dotall = true else if (std.mem.eql(u8, name, "no-unicode")) self.match.unicode = false else if (std.mem.eql(u8, name, "no-messages")) self.no_messages = true else if (std.mem.eql(u8, name, "no-heading")) {} else if (std.mem.eql(u8, name, "regexp")) {
+                    try self.addPattern(try value(args, inline_value));
+                    explicit_patterns = true;
+                } else if (std.mem.eql(u8, name, "file")) {
+                    try self.pattern_files.append(self.allocator, try value(args, inline_value));
+                    explicit_patterns = true;
+                } else if (std.mem.eql(u8, name, "glob")) try self.globs.append(self.allocator, try value(args, inline_value)) else if (std.mem.eql(u8, name, "after-context")) self.search.after_context = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "before-context")) self.search.before_context = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "context")) {
+                    const n = try number(try value(args, inline_value));
+                    self.search.before_context = n;
+                    self.search.after_context = n;
+                } else if (std.mem.eql(u8, name, "max-count")) self.search.max_count = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "max-depth")) self.walk.max_depth = try number(try value(args, inline_value)) else if (std.mem.eql(u8, name, "color")) {
+                    if (!std.mem.eql(u8, try value(args, inline_value), "never")) return error.UnsupportedOption;
+                } else if (std.mem.eql(u8, name, "threads")) {
+                    if (try number(try value(args, inline_value)) != 1) return error.UnsupportedOption;
+                } else if (std.mem.eql(u8, name, "sort")) {
+                    if (!std.mem.eql(u8, try value(args, inline_value), "path")) return error.UnsupportedOption;
+                } else return error.UnsupportedOption;
+            } else if (!positional and arg.len > 1 and arg[0] == '-') {
+                var i: usize = 1;
+                while (i < arg.len) : (i += 1) {
+                    switch (arg[i]) {
+                        'F' => self.match.fixed_strings = true,
+                        'i' => {
+                            self.match.case_insensitive = true;
+                            self.match.smart_case = false;
+                        },
+                        's' => {
+                            self.match.case_insensitive = false;
+                            self.match.smart_case = false;
+                        },
+                        'S' => {
+                            self.match.case_insensitive = false;
+                            self.match.smart_case = true;
+                        },
+                        'w' => self.match.word = true,
+                        'x' => self.match.whole_line = true,
+                        'v' => self.search.invert = true,
+                        'n' => self.line_number = true,
+                        'N' => self.line_number = false,
+                        'b' => self.byte_offset = true,
+                        'c' => self.mode = .count,
+                        'q' => self.mode = .quiet,
+                        'l' => self.mode = .files_with,
+                        'L' => self.walk.follow = true,
+                        'h' => self.help = true,
+                        'H' => self.filename = true,
+                        'o' => self.only_matching = true,
+                        '0' => self.null_filename = true,
+                        'a' => self.search.binary = .text,
+                        'U' => {
+                            self.search.multiline = true;
+                            self.match.multiline = true;
+                        },
+                        'e', 'f', 'g', 'A', 'B', 'C', 'm', 'j' => |flag| {
+                            const v = try value(args, if (i + 1 < arg.len) arg[i + 1 ..] else null);
+                            switch (flag) {
+                                'e' => {
+                                    try self.addPattern(v);
+                                    explicit_patterns = true;
+                                },
+                                'f' => {
+                                    try self.pattern_files.append(self.allocator, v);
+                                    explicit_patterns = true;
+                                },
+                                'g' => try self.globs.append(self.allocator, v),
+                                'A' => self.search.after_context = try number(v),
+                                'B' => self.search.before_context = try number(v),
+                                'C' => {
+                                    const n = try number(v);
+                                    self.search.after_context = n;
+                                    self.search.before_context = n;
+                                },
+                                'm' => self.search.max_count = try number(v),
+                                'j' => if (try number(v) != 1) {
+                                    return error.UnsupportedOption;
+                                },
+                                else => unreachable,
+                            }
+                            break;
+                        },
+                        else => return error.UnsupportedOption,
+                    }
+                }
+            } else {
+                if (!explicit_patterns and self.patterns.items.len == 0 and self.mode != .files) try self.addPattern(arg) else try self.paths.append(self.allocator, arg);
+            }
+        }
+        self.walk.globs = self.globs.items;
+        if (self.search.crlf) self.search.terminator = '\n';
+        self.match.terminator = self.search.terminator;
+        self.search.count_matches = self.mode == .count_matches;
+        self.search.line_number = self.line_number or self.search.before_context > 0 or self.search.after_context > 0;
+        if (self.mode == .quiet or self.mode == .files_with or self.mode == .files_without) {
+            self.search.max_count = @min(self.search.max_count orelse 1, 1);
+            self.search.before_context = 0;
+            self.search.after_context = 0;
+        }
+    }
+};
+
+fn value(args: *std.process.Args.Iterator, inline_value: ?[]const u8) ![]const u8 {
+    return inline_value orelse args.next() orelse error.MissingOptionValue;
+}
+fn number(s: []const u8) !usize {
+    return std.fmt.parseInt(usize, s, 10) catch error.InvalidNumber;
+}

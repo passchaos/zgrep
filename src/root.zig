@@ -1,0 +1,23 @@
+//! Compiled pattern matching, line search and recursive file discovery.
+//! Matchers own their memory. Events borrow the searched buffer and are valid
+//! during the sink callback. Use a separate Matcher for each concurrent worker.
+pub const matcher = @import("matcher.zig");
+pub const Matcher = matcher.Matcher;
+pub const MatchOptions = matcher.Options;
+pub const Span = matcher.Span;
+pub const searcher = @import("searcher.zig");
+pub const Searcher = searcher.Searcher;
+pub const SearchOptions = searcher.Options;
+pub const Sink = searcher.Sink;
+pub const Event = searcher.Event;
+pub const Stats = searcher.Stats;
+pub const glob = @import("glob.zig");
+pub const Ignore = @import("ignore.zig").Ignore;
+pub const walk = @import("walk.zig");
+pub const encoding = @import("encoding.zig");
+pub const input = @import("input.zig");
+pub const Input = input.Input;
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

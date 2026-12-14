@@ -1,0 +1,22 @@
+{
+  "zig": "0.16.0",
+  "optimize": "ReleaseFast",
+  "target": "native",
+  "library_tests": {
+    "Debug": 41,
+    "ReleaseFast": 41
+  },
+  "differential": {
+    "total": 374,
+    "passed": 374,
+    "failed": 0,
+    "deterministic": 174,
+    "randomized": 200,
+    "seconds": 1.0689192479476333
+  },
+  "benchmark_samples": 7,
+  "benchmark_success": true,
+  "binary_integrity_verified": true,
+  "reference_source_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "goal_complete": false
+}

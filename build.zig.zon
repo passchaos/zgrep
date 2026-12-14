@@ -1,0 +1,11 @@
+.{
+    .name = .zgrep,
+    .version = "0.1.0",
+    .fingerprint = 0xcc4b922927eb2df5,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .regexz = .{ .path = "../regexz" },
+        .icuz = .{ .path = "../icuz" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tools", "docs", "README.md", "LICENSE" },
+}
