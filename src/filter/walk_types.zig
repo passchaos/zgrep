@@ -1,0 +1,55 @@
+const std = @import("std");
+pub const Options = struct {
+    hidden: bool = false,
+    no_ignore: bool = false,
+    follow: bool = false,
+    globs: []const []const u8 = &.{},
+    glob_case_insensitive: []const bool = &.{},
+    max_depth: ?usize = null,
+    parents: bool = true,
+    ignore: bool = true,
+    git_ignore: bool = true,
+    git_exclude: bool = true,
+    git_global: bool = true,
+    require_git: bool = true,
+    ignore_file_case_insensitive: bool = false,
+    custom_ignore_filenames: []const []const u8 = &.{},
+    ignore_files: []const []const u8 = &.{},
+    environment: ?*const std.process.Environ.Map = null,
+    types: ?*const @import("../types.zig").Types = null,
+};
+
+pub const Issue = struct { path: []const u8, err: anyerror, line: ?usize = null, fatal: bool = true };
+pub const FileList = struct {
+    allocator: std.mem.Allocator,
+    paths: std.ArrayList([]const u8) = .empty,
+    issues: std.ArrayList(Issue) = .empty,
+
+    pub fn deinit(self: *FileList) void {
+        for (self.paths.items) |path| self.allocator.free(path);
+        for (self.issues.items) |issue| self.allocator.free(issue.path);
+        self.paths.deinit(self.allocator);
+        self.issues.deinit(self.allocator);
+        self.* = undefined;
+    }
+    pub fn addPath(self: *FileList, path: []const u8) !void {
+        const owned = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned);
+        try self.paths.append(self.allocator, owned);
+    }
+    pub fn addIssue(self: *FileList, path: []const u8, err: anyerror) !void {
+        return self.addIssueLine(path, err, null);
+    }
+    pub fn addIssueLine(self: *FileList, path: []const u8, err: anyerror, line: ?usize) !void {
+        return self.appendIssue(path, err, line, true);
+    }
+    pub fn addWarning(self: *FileList, path: []const u8, err: anyerror, line: ?usize) !void {
+        return self.appendIssue(path, err, line, false);
+    }
+    fn appendIssue(self: *FileList, path: []const u8, err: anyerror, line: ?usize, fatal: bool) !void {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const owned = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned);
+        try self.issues.append(self.allocator, .{ .path = owned, .err = err, .line = line, .fatal = fatal });
+    }
+};

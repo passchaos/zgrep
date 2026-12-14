@@ -1,0 +1,503 @@
+{
+  "schema_version": 1,
+  "kind": "zgrep-ripgrep-benchmark",
+  "build_label": "zig 0.16.0 ReleaseFast native Git and types",
+  "started_at_utc": "2026-12-14T15:15:26.059562Z",
+  "executables": {
+    "zgrep": {
+      "path": "/home/passchaos/project-z/zgrep/zig-out/bin/zgrep",
+      "sha256_start": "9805e31684fd6e6f455c3560f3232610eae9b22d05eb9507d1f00dd4c4303f0b",
+      "sha256_end": "9805e31684fd6e6f455c3560f3232610eae9b22d05eb9507d1f00dd4c4303f0b",
+      "unchanged": true
+    },
+    "rg": {
+      "path": "/home/passchaos/Work/ripgrep/target/release/rg",
+      "sha256_start": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+      "sha256_end": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+      "unchanged": true
+    }
+  },
+  "zgrep": "/home/passchaos/project-z/zgrep/zig-out/bin/zgrep",
+  "rg": "/home/passchaos/Work/ripgrep/target/release/rg",
+  "methodology": {
+    "timed_samples_per_executable": 7,
+    "warmups_per_executable": 1,
+    "execution_order": "alternate rg/zgrep and zgrep/rg for each sample",
+    "cache": "warm page cache; no cache eviction",
+    "timing": "wall clock, includes executable startup and output capture",
+    "verification": "exact count stdout and exit status on every invocation",
+    "ratio": "zgrep median / rg median; lower is faster"
+  },
+  "environment": {
+    "python": "3.12.3",
+    "platform": "Linux-6.8.0-151-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": 4,
+    "allowed_cpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31
+    ],
+    "load_average": [
+      3.12158203125,
+      2.84228515625,
+      2.77880859375
+    ],
+    "load_average_end": [
+      3.1923828125,
+      2.86181640625,
+      2.78564453125
+    ]
+  },
+  "versions": {
+    "rg": {
+      "returncode": 0,
+      "stdout": "ripgrep 16.0.0 (rev 3e85c6c148)\n\nfeatures:-pcre2\nsimd(compile):+SSE2,+SSSE3,+AVX2\nsimd(runtime):+SSE2,+SSSE3,+AVX2\n\nPCRE2 is not available in this build of ripgrep.\n",
+      "stderr": ""
+    },
+    "zgrep": {
+      "returncode": 0,
+      "stdout": "zgrep 0.1.0 (Zig 0.16)\n",
+      "stderr": ""
+    }
+  },
+  "corpus": {
+    "large": {
+      "bytes": 33554432,
+      "lines": 262144,
+      "sha256": "9205891021fbe6078e886deb3cb45ae6673f649cd73f8da2a8a62caa7f04f033"
+    },
+    "small": {
+      "bytes": 4194304,
+      "files": 512,
+      "bytes_per_file": 8192,
+      "sha256": "12fb0f22a42d8c35a8c143c693375cf0d160d3d88d3bf053ddf758dc47dd73c7"
+    }
+  },
+  "common_args": [
+    "--color=never",
+    "--no-heading",
+    "--threads=1",
+    "--sort=path",
+    "--count-matches"
+  ],
+  "scenarios": [
+    {
+      "name": "ascii-rare",
+      "args": [
+        "-F",
+        "needle"
+      ],
+      "paths": [
+        "large.txt"
+      ],
+      "corpus_bytes": 33554432,
+      "count": 16,
+      "returncode": 0,
+      "count_output_sha256": "e6c21e8d260fe71882debdb339d2402a2ca7648529bc2303f48649bce0380017",
+      "verified": true,
+      "sample_orders": [
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ]
+      ],
+      "rg": {
+        "samples_seconds": [
+          0.004956528,
+          0.004814189,
+          0.004982127,
+          0.004774892,
+          0.004748401,
+          0.004761511,
+          0.004913566
+        ],
+        "median_seconds": 0.004814189,
+        "minimum_seconds": 0.004748401,
+        "maximum_seconds": 0.004982127,
+        "median_mib_per_second": 6647.017805075788
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.004458523,
+          0.004448254,
+          0.004348874,
+          0.00446155,
+          0.004404855,
+          0.004473366,
+          0.004279423
+        ],
+        "median_seconds": 0.004448254,
+        "minimum_seconds": 0.004279423,
+        "maximum_seconds": 0.004473366,
+        "median_mib_per_second": 7193.833805353742
+      },
+      "zgrep_over_rg": 0.9239882356093622,
+      "speedup_rg_over_zgrep": 1.0822648616738164
+    },
+    {
+      "name": "ascii-dense",
+      "args": [
+        "-F",
+        "alpha"
+      ],
+      "paths": [
+        "large.txt"
+      ],
+      "corpus_bytes": 33554432,
+      "count": 262144,
+      "returncode": 0,
+      "count_output_sha256": "921cab4dd8bd56be04bea95b10a9d25eaeade78e2c888f18e721499bddcf8d71",
+      "verified": true,
+      "sample_orders": [
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ]
+      ],
+      "rg": {
+        "samples_seconds": [
+          0.015753501,
+          0.015763113,
+          0.015604642,
+          0.015768379,
+          0.015433063,
+          0.015601832,
+          0.015443389
+        ],
+        "median_seconds": 0.015604642,
+        "minimum_seconds": 0.015433063,
+        "maximum_seconds": 0.015768379,
+        "median_mib_per_second": 2050.671844954854
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.011495329,
+          0.010925366,
+          0.011432897,
+          0.011529818,
+          0.011453778,
+          0.011602171,
+          0.011150953
+        ],
+        "median_seconds": 0.011453778,
+        "minimum_seconds": 0.010925366,
+        "maximum_seconds": 0.011602171,
+        "median_mib_per_second": 2793.837980795507
+      },
+      "zgrep_over_rg": 0.7339981269676036,
+      "speedup_rg_over_zgrep": 1.3624012967598988
+    },
+    {
+      "name": "ascii-absent",
+      "args": [
+        "-F",
+        "zgrep-absent-marker"
+      ],
+      "paths": [
+        "large.txt"
+      ],
+      "corpus_bytes": 33554432,
+      "count": 0,
+      "returncode": 1,
+      "count_output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "verified": true,
+      "sample_orders": [
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ]
+      ],
+      "rg": {
+        "samples_seconds": [
+          0.004536944,
+          0.004417839,
+          0.004907011,
+          0.004669592,
+          0.005095195,
+          0.005037413,
+          0.005157766
+        ],
+        "median_seconds": 0.004907011,
+        "minimum_seconds": 0.004417839,
+        "maximum_seconds": 0.005157766,
+        "median_mib_per_second": 6521.281488873777
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.004447521,
+          0.00445331,
+          0.004383153,
+          0.004607335,
+          0.004646994,
+          0.004437545,
+          0.004784407
+        ],
+        "median_seconds": 0.00445331,
+        "minimum_seconds": 0.004383153,
+        "maximum_seconds": 0.004784407,
+        "median_mib_per_second": 7185.666391964628
+      },
+      "zgrep_over_rg": 0.9075402521005149,
+      "speedup_rg_over_zgrep": 1.1018795008656481
+    },
+    {
+      "name": "regex-dense",
+      "args": [
+        "line[0-9]+-alpha"
+      ],
+      "paths": [
+        "large.txt"
+      ],
+      "corpus_bytes": 33554432,
+      "count": 262144,
+      "returncode": 0,
+      "count_output_sha256": "921cab4dd8bd56be04bea95b10a9d25eaeade78e2c888f18e721499bddcf8d71",
+      "verified": true,
+      "sample_orders": [
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ]
+      ],
+      "rg": {
+        "samples_seconds": [
+          0.031918286,
+          0.032748204,
+          0.032067602,
+          0.032261785,
+          0.033185823,
+          0.032677922,
+          0.032373986
+        ],
+        "median_seconds": 0.032373986,
+        "minimum_seconds": 0.031918286,
+        "maximum_seconds": 0.033185823,
+        "median_mib_per_second": 988.4479470646586
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.021618782,
+          0.020778171,
+          0.021938226,
+          0.021687278,
+          0.022839106,
+          0.022091856,
+          0.021655163
+        ],
+        "median_seconds": 0.021687278,
+        "minimum_seconds": 0.020778171,
+        "maximum_seconds": 0.022839106,
+        "median_mib_per_second": 1475.519426642661
+      },
+      "zgrep_over_rg": 0.6698982942662668,
+      "speedup_rg_over_zgrep": 1.4927639144017981
+    },
+    {
+      "name": "many-small-files",
+      "args": [
+        "-F",
+        "needle"
+      ],
+      "paths": [
+        "small"
+      ],
+      "corpus_bytes": 4194304,
+      "count": 6665,
+      "returncode": 0,
+      "count_output_sha256": "8450f0fe14b1c359fa1754d5e4538af308e2f10c5380c8d23024937880b4ba93",
+      "verified": true,
+      "sample_orders": [
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ],
+        [
+          "rg",
+          "zgrep"
+        ],
+        [
+          "zgrep",
+          "rg"
+        ]
+      ],
+      "rg": {
+        "samples_seconds": [
+          0.004209383,
+          0.00401924,
+          0.003967973,
+          0.003922891,
+          0.004325849,
+          0.00390441,
+          0.004233933
+        ],
+        "median_seconds": 0.00401924,
+        "minimum_seconds": 0.00390441,
+        "maximum_seconds": 0.004325849,
+        "median_mib_per_second": 995.2130253480757
+      },
+      "zgrep": {
+        "samples_seconds": [
+          0.004537907,
+          0.004672892,
+          0.004430099,
+          0.004405879,
+          0.00435107,
+          0.004606701,
+          0.004821136
+        ],
+        "median_seconds": 0.004537907,
+        "minimum_seconds": 0.00435107,
+        "maximum_seconds": 0.004821136,
+        "median_mib_per_second": 881.4636351075507
+      },
+      "zgrep_over_rg": 1.1290460385545524,
+      "speedup_rg_over_zgrep": 0.8857034751924181
+    }
+  ],
+  "seconds": 1.1428547431714833,
+  "success": true,
+  "binary_integrity_verified": true,
+  "finished_at_utc": "2026-12-14T15:15:27.202386Z"
+}

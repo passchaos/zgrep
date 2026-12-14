@@ -1,0 +1,31 @@
+{
+  "zig": "0.16.0",
+  "optimize": "ReleaseFast",
+  "target": "native",
+  "library_tests": {
+    "Debug": 96,
+    "ReleaseFast": 96
+  },
+  "differential": {
+    "total": 611,
+    "passed": 611,
+    "failed": 0,
+    "deterministic": 411,
+    "stream": 75,
+    "binary": 51,
+    "filters": 112,
+    "randomized": 200,
+    "seconds": 1.981708665844053
+  },
+  "reference_version": "16.0.0",
+  "reference_source_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+  "builtin_types": 231,
+  "builtin_globs": 647,
+  "builtin_list_sha256": "3572841b91c4ae3e95f35a4673952f4bb6b897c02e66eeb3796cc0cdb00e1602",
+  "benchmark_samples": 7,
+  "benchmark_success": true,
+  "binary_sha256": "9805e31684fd6e6f455c3560f3232610eae9b22d05eb9507d1f00dd4c4303f0b",
+  "reference_sha256": "b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d",
+  "binary_integrity_verified": true,
+  "goal_complete": false
+}

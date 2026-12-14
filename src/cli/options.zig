@@ -1,5 +1,6 @@
 const std = @import("std");
 const zgrep = @import("zgrep");
+pub const TypeChange = union(enum) { add: []const u8, clear: []const u8, select: []const u8, negate: []const u8 };
 
 pub const Options = struct {
     allocator: std.mem.Allocator,
@@ -7,11 +8,19 @@ pub const Options = struct {
     pattern_files: std.ArrayList([]const u8) = .empty,
     paths: std.ArrayList([]const u8) = .empty,
     globs: std.ArrayList([]const u8) = .empty,
+    iglobs: std.ArrayList([]const u8) = .empty,
+    glob_cases: std.ArrayList(bool) = .empty,
+    ignore_files: std.ArrayList([]const u8) = .empty,
+    type_changes: std.ArrayList(TypeChange) = .empty,
+    type_list: bool = false,
+    glob_case_insensitive: bool = false,
+    no_ignore_vcs: bool = false,
+    unrestricted: usize = 0,
     match: zgrep.MatchOptions = .{},
     search: zgrep.SearchOptions = .{ .binary = .quit },
     input: zgrep.input.Options = .{ .mmap = .auto },
     binary_explicit: ?@FieldType(zgrep.SearchOptions, "binary") = null,
-    walk: zgrep.walk.Options = .{},
+    walk: zgrep.walk.Options = .{ .custom_ignore_filenames = &.{".rgignore"} },
     mode: enum { lines, count, count_matches, quiet, files_with, files_without, files } = .lines,
     filename: ?bool = null,
     line_number: bool = false,
@@ -31,6 +40,10 @@ pub const Options = struct {
         self.pattern_files.deinit(self.allocator);
         self.paths.deinit(self.allocator);
         self.globs.deinit(self.allocator);
+        self.iglobs.deinit(self.allocator);
+        self.glob_cases.deinit(self.allocator);
+        self.ignore_files.deinit(self.allocator);
+        self.type_changes.deinit(self.allocator);
     }
     pub fn addPattern(self: *Options, pattern: []const u8) !void {
         try self.patterns.append(self.allocator, pattern);
@@ -47,6 +60,104 @@ pub const Options = struct {
                 const split = std.mem.indexOfScalar(u8, arg, '=');
                 const name = arg[2..(split orelse arg.len)];
                 const inline_value = if (split) |i| arg[i + 1 ..] else null;
+                if (std.mem.eql(u8, name, "ignore-file")) {
+                    try self.ignore_files.append(self.allocator, try value(args, inline_value));
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "iglob")) {
+                    try self.iglobs.append(self.allocator, try value(args, inline_value));
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "glob-case-insensitive")) {
+                    self.glob_case_insensitive = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-glob-case-insensitive")) {
+                    self.glob_case_insensitive = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "ignore-file-case-insensitive")) {
+                    self.walk.ignore_file_case_insensitive = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-ignore-file-case-insensitive")) {
+                    self.walk.ignore_file_case_insensitive = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-ignore-parent")) {
+                    self.walk.parents = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "ignore-parent")) {
+                    self.walk.parents = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-ignore-dot")) {
+                    self.walk.ignore = false;
+                    self.walk.custom_ignore_filenames = &.{};
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "ignore-dot")) {
+                    self.walk.ignore = true;
+                    self.walk.custom_ignore_filenames = &.{".rgignore"};
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-ignore-vcs")) {
+                    self.no_ignore_vcs = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "ignore-vcs")) {
+                    self.no_ignore_vcs = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-ignore-global")) {
+                    self.walk.git_global = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "ignore-global")) {
+                    self.walk.git_global = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-ignore-exclude")) {
+                    self.walk.git_exclude = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "ignore-exclude")) {
+                    self.walk.git_exclude = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "no-require-git")) {
+                    self.walk.require_git = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "require-git")) {
+                    self.walk.require_git = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "ignore")) {
+                    self.walk.no_ignore = false;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "type-list")) {
+                    self.type_list = true;
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "type-add")) {
+                    try self.type_changes.append(self.allocator, .{ .add = try value(args, inline_value) });
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "type-clear")) {
+                    try self.type_changes.append(self.allocator, .{ .clear = try value(args, inline_value) });
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "type")) {
+                    try self.type_changes.append(self.allocator, .{ .select = try value(args, inline_value) });
+                    continue;
+                }
+                if (std.mem.eql(u8, name, "type-not")) {
+                    try self.type_changes.append(self.allocator, .{ .negate = try value(args, inline_value) });
+                    continue;
+                }
                 if (std.mem.eql(u8, name, "no-mmap")) {
                     self.input.mmap = .never;
                     continue;
@@ -141,11 +252,20 @@ pub const Options = struct {
                             self.search.binary = .text;
                             self.binary_explicit = .text;
                         },
+                        'u' => {
+                            self.unrestricted += 1;
+                            self.walk.no_ignore = true;
+                            if (self.unrestricted >= 2) self.walk.hidden = true;
+                            if (self.unrestricted >= 3) {
+                                self.search.binary = .text;
+                                self.binary_explicit = .text;
+                            }
+                        },
                         'U' => {
                             self.search.multiline = true;
                             self.match.multiline = true;
                         },
-                        'e', 'f', 'g', 'A', 'B', 'C', 'm', 'j' => |flag| {
+                        'e', 'f', 'g', 't', 'T', 'A', 'B', 'C', 'm', 'j' => |flag| {
                             const v = try value(args, if (i + 1 < arg.len) arg[i + 1 ..] else null);
                             switch (flag) {
                                 'e' => {
@@ -157,6 +277,8 @@ pub const Options = struct {
                                     explicit_patterns = true;
                                 },
                                 'g' => try self.globs.append(self.allocator, v),
+                                't' => try self.type_changes.append(self.allocator, .{ .select = v }),
+                                'T' => try self.type_changes.append(self.allocator, .{ .negate = v }),
                                 'A' => self.search.after_context = try number(v),
                                 'B' => self.search.before_context = try number(v),
                                 'C' => {
@@ -179,7 +301,19 @@ pub const Options = struct {
                 if (!explicit_patterns and self.patterns.items.len == 0 and self.mode != .files) try self.addPattern(arg) else try self.paths.append(self.allocator, arg);
             }
         }
+        for (self.globs.items) |_| try self.glob_cases.append(self.allocator, self.glob_case_insensitive);
+        for (self.iglobs.items) |pattern| {
+            try self.globs.append(self.allocator, pattern);
+            try self.glob_cases.append(self.allocator, true);
+        }
         self.walk.globs = self.globs.items;
+        self.walk.glob_case_insensitive = self.glob_cases.items;
+        self.walk.ignore_files = self.ignore_files.items;
+        if (self.no_ignore_vcs) {
+            self.walk.git_ignore = false;
+            self.walk.git_exclude = false;
+            self.walk.git_global = false;
+        }
         if (self.search.crlf) self.search.terminator = '\n';
         if (self.search.terminator == 0) {
             self.search.binary = .text;

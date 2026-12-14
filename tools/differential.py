@@ -30,6 +30,8 @@ class Case:
     args: tuple[str, ...]
     category: str = "deterministic"
     input: bytes | None = None
+    cwd: str = "."
+    env: dict[str, str | None] | None = None
 
 
 def executable(value: str) -> str:
@@ -75,6 +77,35 @@ def write(root: Path, name: str, data: bytes) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+
+
+def isolated_environment(root: Path) -> dict[str, str]:
+    """Keep user configuration out of both sides, including legacy cases."""
+    home, xdg = root / "isolated/home", root / "isolated/xdg"
+    home.mkdir(parents=True, exist_ok=True)
+    xdg.mkdir(parents=True, exist_ok=True)
+    empty = root / "isolated/empty-gitconfig"
+    empty.write_bytes(b"")
+    environment = dict(os.environ)
+    for name in ("RIPGREP_CONFIG_PATH", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE"):
+        environment.pop(name, None)
+    for name in list(environment):
+        if name.startswith("GIT_CONFIG_KEY_") or name.startswith("GIT_CONFIG_VALUE_"):
+            environment.pop(name)
+    environment.update(HOME=str(home), XDG_CONFIG_HOME=str(xdg),
+                       GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_SYSTEM=str(empty),
+                       GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0")
+    return environment
+
+
+def case_environment(base: dict[str, str], overrides: dict[str, str | None] | None) -> dict[str, str]:
+    environment = dict(base)
+    for name, value in (overrides or {}).items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
+    return environment
 
 
 def deterministic_cases(root: Path) -> list[Case]:
@@ -433,6 +464,232 @@ def binary_cases(root: Path) -> list[Case]:
     return cases
 
 
+def filter_cases(root: Path) -> list[Case]:
+    """Reference-driven rule sources, search roots, config, types and overrides."""
+    project = "filters/parents/project"
+    write(root, "filters/parents/.ignore", b"parent-dot.txt\npriority.txt\n")
+    write(root, "filters/parents/.rgignore", b"parent-rg.txt\n!priority.txt\n")
+    write(root, "filters/parents/.gitignore", b"parent-git.txt\n")
+    write(root, f"{project}/.git/config", b"[core]\nexcludesFile = ../../local-config.ignore\n")
+    write(root, "filters/local-config.ignore", b"local-config.txt\n")
+    write(root, f"{project}/.git/info/exclude", b"repo-exclude.txt\npriority.txt\n")
+    write(root, f"{project}/.gitignore", b"repo-git.txt\npriority.txt\n!hidden-keep.txt\nvendor/\n")
+    write(root, f"{project}/.ignore", b"repo-dot.txt\n!priority.txt\nshared.txt\ncase.txt\n")
+    write(root, f"{project}/.rgignore", b"repo-rg.txt\n!shared.txt\n.hidden-keep.txt\n")
+    names = ("visible.txt", "parent-dot.txt", "parent-rg.txt", "parent-git.txt",
+             "repo-dot.txt", "repo-rg.txt", "repo-git.txt", "repo-exclude.txt",
+             "priority.txt", "shared.txt", "global-ignore.txt", "xdg-ignore.txt",
+             "system-ignore.txt", "local-config.txt", "custom-ignore.txt", "Case.TXT", "CustomCase.TXT", "GlobalCase.TXT",
+             ".hidden.txt", ".hidden-keep.txt", "vendor/keep.txt")
+    for name in names:
+        write(root, f"{project}/{name}", b"alpha\n")
+        if "/" not in name and not name.startswith("."):
+            write(root, f"{project}/src/{name}", b"alpha\n")
+    write(root, f"{project}/src/.ignore", b"!repo-dot.txt\nnested-dot.txt\n")
+    write(root, f"{project}/src/.rgignore", b"!repo-rg.txt\nnested-rg.txt\n")
+    write(root, f"{project}/src/.gitignore", b"!repo-git.txt\nnested-git.txt\n")
+    for name in ("nested-dot.txt", "nested-rg.txt", "nested-git.txt"):
+        write(root, f"{project}/src/{name}", b"alpha\n")
+    write(root, f"{project}/nested-repo/.git/config", b"[core]\nrepositoryformatversion = 0\n")
+    write(root, f"{project}/nested-repo/.gitignore", b"inner-git.txt\n")
+    for name in ("visible.txt", "repo-git.txt", "repo-dot.txt", "parent-git.txt", "parent-dot.txt", "inner-git.txt", "global-ignore.txt"):
+        write(root, f"{project}/nested-repo/{name}", b"alpha\n")
+    for base in ("filters/nonrepo", "filters/nonrepo-parent/child"):
+        for name in ("visible.txt", "git-only.txt", "dot-only.txt", "rg-only.txt", "parent-git.txt", "parent-dot.txt", "global-ignore.txt"):
+            write(root, f"{base}/{name}", b"alpha\n")
+        write(root, f"{base}/.gitignore", b"git-only.txt\n")
+        write(root, f"{base}/.ignore", b"dot-only.txt\n")
+        write(root, f"{base}/.rgignore", b"rg-only.txt\n")
+    write(root, "filters/nonrepo-parent/.gitignore", b"parent-git.txt\n")
+    write(root, "filters/nonrepo-parent/.ignore", b"parent-dot.txt\n")
+    write(root, "filters/worktree/.git", b"gitdir: ../gitdir\n")
+    write(root, "filters/gitdir/config", b"[core]\nexcludesFile = ../local-config.ignore\n")
+    write(root, "filters/gitdir/commondir", b".\n")
+    write(root, "filters/gitdir/info/exclude", b"worktree-exclude.txt\n")
+    write(root, "filters/worktree/.gitignore", b"worktree-git.txt\n")
+    for name in ("visible.txt", "worktree-exclude.txt", "worktree-git.txt", "local-config.txt", "global-ignore.txt"):
+        write(root, f"filters/worktree/{name}", b"alpha\n")
+    write(root, "filters/common-worktree/.git", b"gitdir: ../common/worktrees/check\n")
+    write(root, "filters/common/worktrees/check/commondir", b"../..\n")
+    write(root, "filters/common/config", b"[core]\nrepositoryformatversion = 0\n")
+    write(root, "filters/common/info/exclude", b"common-exclude.txt\n")
+    for name in ("visible.txt", "common-exclude.txt"):
+        write(root, f"filters/common-worktree/{name}", b"alpha\n")
+    write(root, "filters/absolute-worktree/.git", f"gitdir: {root}/filters/gitdir\n".encode())
+    for name in ("visible.txt", "worktree-exclude.txt"):
+        write(root, f"filters/absolute-worktree/{name}", b"alpha\n")
+    write(root, "filters/absolute-common-worktree/.git", f"gitdir: {root}/filters/common/worktrees/check\n".encode())
+    write(root, "filters/absolute-common-v2/.git", f"gitdir: {root}/filters/common/worktrees/absolute\n".encode())
+    write(root, "filters/common/worktrees/absolute/commondir", f"{root}/filters/common\n".encode())
+    for base in ("filters/absolute-common-worktree", "filters/absolute-common-v2"):
+        for name in ("visible.txt", "common-exclude.txt"):
+            write(root, f"{base}/{name}", b"alpha\n")
+    write(root, "filters/custom.ignore", b"custom-ignore.txt\npriority.txt\nshared.txt\n")
+    write(root, "filters/custom-include.ignore", b"!custom-ignore.txt\n!repo-git.txt\n")
+    write(root, "filters/custom-case.ignore", b"customcase.txt\n")
+    write(root, "filters/parents/project/cwd.ignore", b"src/visible.txt\n")
+    write(root, "filters/invalid-utf8/.git/config", b"[core]\nrepositoryformatversion = 0\n")
+    write(root, "filters/invalid-utf8/.gitignore", b"\xef\xbb\xbfskip-before.txt\r\n\xff\xfe\r\nskip-after.txt\r\n")
+    for name in ("skip-before.txt", "skip-after.txt", "visible.txt"):
+        write(root, f"filters/invalid-utf8/{name}", b"alpha\n")
+
+    config_home, config_xdg = root / "filter-config/home", root / "filter-config/xdg"
+    write(root, "filter-config/home/.gitconfig", b"[core]\n excludesFile = ~/global.ignore\n")
+    write(root, "filter-config/home/global.ignore", b"global-ignore.txt\npriority.txt\nglobalcase.txt\n")
+    write(root, "filter-config/xdg/git/ignore", b"xdg-ignore.txt\n")
+    write(root, "filter-config/xdg-default/git/ignore", b"xdg-ignore.txt\n")
+    write(root, "filter-config/xdg/custom.ignore", b"xdg-ignore.txt\n")
+    write(root, "filter-config/xdg/git/config", f"[core]\nexcludesFile = {config_xdg}/custom.ignore\n".encode())
+    write(root, "filter-config/global-env.gitconfig", f"[core]\nexcludesFile = {config_home}/global.ignore\n".encode())
+    write(root, "filter-config/override.gitconfig", f"[core]\nexcludesFile = {root}/filter-config/system.ignore\n".encode())
+    write(root, "filter-config/system.ignore", b"system-ignore.txt\n")
+    write(root, "filter-config/system.gitconfig", f"[core]\nexcludesFile = {root}/filter-config/system.ignore\n".encode())
+    write(root, "filter-config/include-home/.gitconfig", b"[include]\npath = child.gitconfig\n")
+    write(root, "filter-config/include-home/child.gitconfig", f"[core]\nexcludesFile = {config_home}/global.ignore\n".encode())
+    write(root, "filter-config/default-home/.config/git/ignore", b"global-ignore.txt\n")
+    write(root, "filter-config/quoted-home/.gitconfig", b'[core]\n ExClUdEsFiLe = "~/global.ignore"\n')
+    write(root, "filter-config/quoted-home/global.ignore", b"global-ignore.txt\n")
+    home_env = {"HOME": str(config_home), "XDG_CONFIG_HOME": str(config_xdg), "GIT_CONFIG_GLOBAL": None}
+    xdg_env = {"HOME": str(root / "isolated/home"), "XDG_CONFIG_HOME": str(config_xdg), "GIT_CONFIG_GLOBAL": None}
+    include_env = {"HOME": str(root / "filter-config/include-home"), "GIT_CONFIG_GLOBAL": None}
+    default_env = {"HOME": str(root / "filter-config/default-home"), "XDG_CONFIG_HOME": None, "GIT_CONFIG_GLOBAL": None}
+
+    types = "filters/types"
+    for name in ("main.rs", "lib.py", "readme.md", "index.html", "main.c", "main.cpp", "header.h",
+                 "notes.txt", "custom.foo", "extra.bar", "Makefile", "Cargo.toml", "package.json",
+                 "unknown.zzz", "LICENSE", "script", "UPPER.RS", ".hidden.rs", "blocked.rs", "kept.py",
+                 "ignored.foo", "dir/folder.rs/inner.py", "dir/noext", "src/lib.rs", "src/test.c",
+                 "src/x.h", "lib/code.py", "src/keep.foo", "alpha1.txt", "beta2.txt", "digit7.md",
+                 "literal{a}.txt", "space name.txt", "猫.txt", "ÉLAN.txt", "éclair.txt", "foobar", "bar"):
+        write(root, f"{types}/{name}", b"alpha\n")
+    write(root, f"{types}/.git/config", b"[core]\nrepositoryformatversion = 0\n")
+    write(root, f"{types}/.gitignore", b"blocked.rs\nkept.py\n")
+    write(root, f"{types}/.ignore", b"ignored.foo\n")
+    cases = []
+
+    def add(name: str, *args: str, cwd: str = ".", env: dict[str, str | None] | None = None) -> None:
+        cases.append(Case(f"filters-{name}", tuple(args), cwd=cwd, env=env))
+
+    # Source priority and ancestor discovery are observed both as search and file lists.
+    add("hierarchy-default", "alpha", project)
+    add("hierarchy-files", "--files", project)
+    add("hierarchy-from-cwd", "alpha", ".", cwd=project)
+    add("ancestor-start-src", "alpha", "src", cwd=project)
+    add("ancestor-cwd-src", "--files", ".", cwd=f"{project}/src")
+    for flag in ("--no-ignore-parent", "--no-ignore-vcs", "--no-ignore-dot", "--no-ignore-exclude", "--no-ignore-global", "--no-ignore"):
+        add(f"hierarchy-{flag[2:]}", flag, "alpha", project)
+    add("ancestor-no-parent", "--no-ignore-parent", "alpha", ".", cwd=f"{project}/src")
+    add("ancestor-no-git", "--no-ignore-vcs", "alpha", ".", cwd=f"{project}/src")
+    add("hierarchy-hidden", "--hidden", "alpha", project)
+    add("explicit-ignored", "alpha", f"{project}/repo-git.txt", f"{project}/repo-dot.txt")
+    add("explicit-hidden", "alpha", f"{project}/.hidden.txt")
+    add("explicit-with-negative-glob", "-g", "!*.txt", "alpha", f"{project}/repo-dot.txt")
+    add("nested-git-barrier", "--files", f"{project}/nested-repo")
+    add("nested-git-from-cwd", "alpha", ".", cwd=f"{project}/nested-repo")
+    add("nonrepo-default", "--files", "filters/nonrepo")
+    add("nonrepo-require-disabled", "--no-require-git", "--files", "filters/nonrepo")
+    add("nonrepo-no-dot", "--no-ignore-dot", "alpha", "filters/nonrepo")
+    add("nonrepo-ancestor", "alpha", ".", cwd="filters/nonrepo-parent/child")
+    add("nonrepo-ancestor-require-disabled", "--no-require-git", "alpha", ".", cwd="filters/nonrepo-parent/child")
+    add("nonrepo-ancestor-no-parent", "--no-require-git", "--no-ignore-parent", "alpha", ".", cwd="filters/nonrepo-parent/child")
+    add("worktree-gitfile", "--files", "filters/worktree")
+    add("worktree-no-exclude", "--no-ignore-exclude", "--files", "filters/worktree")
+    add("worktree-no-git", "--no-ignore-vcs", "--files", "filters/worktree")
+    add("worktree-commondir", "--files", "filters/common-worktree")
+    add("worktree-commondir-no-exclude", "--no-ignore-exclude", "--files", "filters/common-worktree")
+    add("worktree-relative-gitdir-from-cwd", "--files", ".", cwd="filters/worktree")
+    add("worktree-absolute-gitdir", "--files", "filters/absolute-worktree")
+    add("worktree-absolute-gitdir-relative-commondir", "--files", "filters/absolute-common-worktree")
+    add("worktree-absolute-gitdir-absolute-commondir", "--files", "filters/absolute-common-v2")
+    add("global-home-config", "--files", project, env=home_env)
+    add("global-home-case-insensitive", "--ignore-file-case-insensitive", "--files", project, env=home_env)
+    add("global-home-no-global", "--no-ignore-global", "--files", project, env=home_env)
+    add("global-home-no-git", "--no-ignore-vcs", "--files", project, env=home_env)
+    add("global-home-nonrepo", "--files", "filters/nonrepo", env=home_env)
+    add("global-home-nonrepo-no-require", "--no-require-git", "--files", "filters/nonrepo", env=home_env)
+    add("global-home-nested-repo", "--files", f"{project}/nested-repo", env=home_env)
+    add("global-home-no-parent", "--no-ignore-parent", "--files", ".", cwd=project, env=home_env)
+    add("global-xdg-config", "--files", project, env=xdg_env)
+    add("global-env-config", "--files", project, env={"GIT_CONFIG_GLOBAL": str(root / "filter-config/global-env.gitconfig")})
+    add("global-env-case-insensitive", "--ignore-file-case-insensitive", "--files", project,
+        env={"GIT_CONFIG_GLOBAL": str(root / "filter-config/global-env.gitconfig")})
+    add("global-env-overrides-home", "--files", project, env={**home_env, "GIT_CONFIG_GLOBAL": str(root / "filter-config/override.gitconfig")})
+    add("global-home-quoted-config", "--files", project, env={"HOME": str(root / "filter-config/quoted-home"), "GIT_CONFIG_GLOBAL": None})
+    add("global-system-config", "--files", project, env={"GIT_CONFIG_SYSTEM": str(root / "filter-config/system.gitconfig"), "GIT_CONFIG_NOSYSTEM": "0"})
+    add("global-include-config", "--files", project, env=include_env)
+    add("global-default-home-ignore", "--files", project, env=default_env)
+    add("global-xdg-default-ignore", "--files", project, env={"XDG_CONFIG_HOME": str(root / "filter-config/xdg-default"), "GIT_CONFIG_GLOBAL": None, "HOME": str(root / "isolated/home")})
+    add("global-worktree", "--files", "filters/worktree", env=home_env)
+    for name, flags in (
+        ("custom", ("--ignore-file", "filters/custom.ignore")),
+        ("custom-last-include", ("--ignore-file", "filters/custom.ignore", "--ignore-file", "filters/custom-include.ignore")),
+        ("custom-last-exclude", ("--ignore-file", "filters/custom-include.ignore", "--ignore-file", "filters/custom.ignore")),
+        ("custom-no-ignore", ("--no-ignore", "--ignore-file", "filters/custom.ignore")),
+        ("custom-case-sensitive", ("--ignore-file", "filters/custom-case.ignore")),
+        ("custom-case-insensitive", ("--ignore-file-case-insensitive", "--ignore-file", "filters/custom-case.ignore")),
+    ):
+        add(name, *flags, "alpha", project)
+    add("custom-relative-cwd", "--ignore-file", "cwd.ignore", "--files", "src", cwd=project)
+    add("custom-missing", "--ignore-file", "filters/missing.ignore", "alpha", project)
+    add("ignore-case-insensitive", "--ignore-file-case-insensitive", "alpha", project)
+    add("ignore-invalid-utf8-partial", "--files", "filters/invalid-utf8")
+    add("ignore-invalid-utf8-no-messages", "--no-messages", "alpha", "filters/invalid-utf8")
+    add("custom-overridden-glob", "--ignore-file", "filters/custom.ignore", "-g", "custom-ignore.txt", "alpha", project)
+    # Types select basenames and preserve ignore/glob priority.
+    type_options = [
+        ("rust", ("-t", "rust")), ("python", ("-t", "py")), ("multiple", ("-t", "rust", "-t", "py")),
+        ("not-rust", ("-T", "rust")), ("all", ("-t", "all")), ("not-all", ("-T", "all")),
+        ("last-exclude", ("-t", "rust", "-T", "rust")), ("last-include", ("-T", "rust", "-t", "rust")),
+        ("cpp-overlap", ("-t", "c", "-T", "cpp")),
+        ("custom", ("--type-add", "mine:*.foo", "-t", "mine")),
+        ("custom-multiple", ("--type-add", "mine:*.foo", "--type-add", "mine:*.bar", "-t", "mine")),
+        ("custom-include", ("--type-add", "mine:include:rust,py", "-t", "mine")),
+        ("clear-replace", ("--type-clear", "rust", "--type-add", "rust:*.foo", "-t", "rust")),
+        ("clear-unknown", ("--type-clear", "unknown", "-t", "rust")),
+        ("select-before-add", ("-t", "mine", "--type-add", "mine:*.foo")),
+        ("snapshot-all", ("-t", "all", "--type-add", "mine:*.foo")),
+        ("include-snapshot", ("--type-add", "mine:include:rust", "--type-clear", "rust", "-t", "mine")),
+        ("glob-includes-other", ("-t", "rust", "-g", "*.py")),
+        ("glob-excludes-rust", ("-t", "rust", "-g", "!main.rs")),
+        ("hidden", ("-t", "rust", "--hidden")),
+    ]
+    for name, options in type_options:
+        add(f"type-{name}", *options, "alpha", types)
+    add("type-explicit-bypass", "-t", "rust", "alpha", f"{types}/lib.py")
+    add("type-unknown-error", "-t", "unknown", "alpha", types)
+    add("type-cleared-selection-error", "-t", "rust", "--type-clear", "rust", "alpha", types)
+    add("type-invalid-definition-error", "--type-add", "bad-name:*.foo", "alpha", types)
+    add("type-include-unknown-error", "--type-add", "mine:include:unknown", "alpha", types)
+    add("type-selected-bad-glob-error", "--type-add", "mine:[", "-t", "mine", "alpha", types)
+    add("type-unselected-bad-glob-list", "--type-add", "mine:[", "--type-list")
+    add("type-empty-alternative", "--type-add", "mine:{foo,}bar", "-t", "mine", "alpha", types)
+    add("type-list-complete", "--type-list")
+    add("type-list-custom", "--type-add", "mine:*.foo", "--type-add", "mine:*.bar", "--type-list")
+    add("type-list-clear", "--type-clear", "rust", "--type-list")
+    add("type-list-clear-all", "--type-clear", "all", "--type-list")
+    glob_options = [
+        ("brace-extensions", ("-g", "*.{rs,py}")),
+        ("brace-paths", ("-g", "{src,lib}/**")),
+        ("brace-nested", ("-g", "{src,{lib,dir}}/**")),
+        ("posix-alpha", ("-g", "[[:alpha:]]*.txt")),
+        ("posix-digit", ("-g", "*[[:digit:]]*")),
+        ("unicode-question", ("-g", "?.txt")),
+        ("unicode-range", ("-g", "[é-猫]*.txt")),
+        ("insensitive", ("--iglob", "*.RS")),
+        ("insensitive-exclude", ("--iglob", "*.rs", "--iglob", "!MAIN.RS")),
+        ("last-exclude", ("-g", "*.txt", "-g", "!alpha1.txt")),
+        ("last-include", ("-g", "!*.txt", "-g", "alpha1.txt")),
+        ("escaped-braces", ("-g", r"literal\{a\}.txt")),
+        ("spaces", ("-g", "space name.txt")),
+        ("hidden-override", ("-g", ".hidden.rs")),
+        ("ignored-override", ("-g", "blocked.rs")),
+        ("empty-alternative", ("-g", "{foo,}bar")),
+    ]
+    for name, options in glob_options:
+        add(f"glob-{name}", *options, "alpha", types)
+    return cases
+
+
 def randomized_cases(root: Path, seed: int, count: int) -> list[Case]:
     rng = random.Random(seed)
     words = ["alpha", "ALPHA", "Alpha", "beta", "needle", "NEEDLE", "omega",
@@ -491,10 +748,11 @@ def randomized_cases(root: Path, seed: int, count: int) -> list[Case]:
     return cases
 
 
-def run(command: list[str], cwd: Path, timeout: float, input_data: bytes | None = None) -> dict:
+def run(command: list[str], cwd: Path, timeout: float, input_data: bytes | None = None,
+        environment: dict[str, str] | None = None) -> dict:
     started = time.perf_counter()
     try:
-        environment = dict(os.environ)
+        environment = dict(os.environ if environment is None else environment)
         environment.pop("RIPGREP_CONFIG_PATH", None)
         result = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=timeout, check=False,
@@ -541,7 +799,7 @@ def main() -> int:
     if args.random_cases < 0 or args.timeout <= 0:
         parser.error("--random-cases must be nonnegative and --timeout must be positive")
     started = time.perf_counter()
-    report = {"schema_version": 1, "suite_version": 5, "kind": "zgrep-ripgrep-differential",
+    report = {"schema_version": 1, "suite_version": 6, "kind": "zgrep-ripgrep-differential",
               "started_at_utc": utc_now()}
     try:
         zgrep, rg = executable(args.zgrep), executable(args.rg)
@@ -551,13 +809,14 @@ def main() -> int:
             binary["sha256_start"] = file_sha256(binary["path"])
         with tempfile.TemporaryDirectory(prefix="zgrep-differential-") as temporary:
             root = Path(temporary)
+            base_environment = isolated_environment(root)
             versions = {}
             for name, path in (("rg", rg), ("zgrep", zgrep)):
-                version = run([path, "--version"], root, args.timeout)
+                version = run([path, "--version"], root, args.timeout, environment=base_environment)
                 versions[name] = {"returncode": version["returncode"],
                                   "stdout": version["stdout"].decode("utf-8", errors="backslashreplace"),
                                   "stderr": version["stderr"].decode("utf-8", errors="backslashreplace")}
-            cases = (deterministic_cases(root) + stream_cases(root) + binary_cases(root)
+            cases = (deterministic_cases(root) + stream_cases(root) + binary_cases(root) + filter_cases(root)
                      + randomized_cases(root, args.seed, args.random_cases))
             if args.case:
                 cases = [case for case in cases if any(text in case.name for text in args.case)]
@@ -567,13 +826,15 @@ def main() -> int:
             results = []
             failures = []
             for case in cases:
-                reference = run([rg, *common, *case.args], root, args.timeout, case.input)
-                actual = run([zgrep, *common, *case.args], root, args.timeout, case.input)
+                environment = case_environment(base_environment, case.env)
+                reference = run([rg, *common, *case.args], root / case.cwd, args.timeout, case.input, environment)
+                actual = run([zgrep, *common, *case.args], root / case.cwd, args.timeout, case.input, environment)
                 passed = (not reference["timed_out"] and not actual["timed_out"]
                           and actual["returncode"] == reference["returncode"]
                           and actual["stdout"] == reference["stdout"])
                 record = {"name": case.name, "category": case.category,
                           "args": list(case.args), "passed": passed,
+                          "cwd": case.cwd, "env_overrides": case.env or {},
                           "rg": describe_result(reference, not passed),
                           "zgrep": describe_result(actual, not passed)}
                 if case.input is not None:
@@ -583,7 +844,9 @@ def main() -> int:
                     failures.append(record)
             report.update({"seed": args.seed,
                       "versions": versions,
-                      "environment": {"python": sys.version.split()[0], "platform": sys.platform},
+                      "environment": {"python": sys.version.split()[0], "platform": sys.platform,
+                                      "configuration_isolation": {name: base_environment[name] for name in
+                                          ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT")}},
                       "comparison": "exact stdout bytes and exit status; stderr diagnostic only",
                       "common_args": common,
                       "summary": {"total": len(cases), "passed": len(cases) - len(failures),
@@ -591,6 +854,7 @@ def main() -> int:
                                   "deterministic": sum(c.category == "deterministic" for c in cases),
                                   "stream": sum(c.name.startswith("stream-") for c in cases),
                                   "binary": sum(c.name.startswith("binary-") for c in cases),
+                                  "filters": sum(c.name.startswith("filters-") for c in cases),
                                   "randomized": sum(c.category == "randomized" for c in cases),
                                   "seconds": time.perf_counter() - started},
                       "failures": failures, "cases": results})

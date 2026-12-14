@@ -1,262 +1,14 @@
-//! Recursive discovery. Explicit roots bypass filters; positive command-line
-//! globs override ignore and hidden rules for the entry they actually match.
+//! Recursive discovery with Git-aware ignore, type and glob filtering.
 const std = @import("std");
-const Ignore = @import("ignore.zig").Ignore;
-const glob = @import("glob.zig");
-
-pub const Options = struct {
-    hidden: bool = false,
-    no_ignore: bool = false,
-    follow: bool = false,
-    globs: []const []const u8 = &.{},
-    max_depth: ?usize = null,
-};
-
-pub const Issue = struct {
-    path: []const u8,
-    err: anyerror,
-};
-
-pub const FileList = struct {
-    allocator: std.mem.Allocator,
-    paths: std.ArrayList([]const u8) = .empty,
-    issues: std.ArrayList(Issue) = .empty,
-
-    pub fn deinit(self: *FileList) void {
-        for (self.paths.items) |path| self.allocator.free(path);
-        for (self.issues.items) |issue| self.allocator.free(issue.path);
-        self.paths.deinit(self.allocator);
-        self.issues.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    fn addPath(self: *FileList, path: []const u8) !void {
-        const owned = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(owned);
-        try self.paths.append(self.allocator, owned);
-    }
-
-    fn addIssue(self: *FileList, path: []const u8, err: anyerror) !void {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        const owned = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(owned);
-        try self.issues.append(self.allocator, .{ .path = owned, .err = err });
-    }
-};
-
-/// Filesystem failures are accumulated in `issues`; allocation and invalid
-/// command-line glob errors are returned. A bad root does not discard files
-/// collected from other roots. File content access remains the searcher's job.
-pub fn collect(allocator: std.mem.Allocator, io: std.Io, roots: []const []const u8, options: Options) !FileList {
-    var list: FileList = .{ .allocator = allocator };
-    errdefer list.deinit();
-    var ignore = Ignore.init(allocator);
-    defer ignore.deinit();
-    for (options.globs) |pattern| try glob.validate(if (std.mem.startsWith(u8, pattern, "!")) pattern[1..] else pattern);
-    // Command-line globs are rooted at the process cwd, independently of
-    // each search root. Ignore-file rules retain their own walk-relative base.
-    const override_base: ?[:0]u8 = if (options.globs.len == 0) null else std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator) catch |err| blk: {
-        try list.addIssue(".", err);
-        break :blk null;
-    };
-    defer if (override_base) |base| allocator.free(base);
-    var walker: Walker = .{
-        .list = &list,
-        .io = io,
-        .ignore = &ignore,
-        .options = options,
-        .override_base = if (override_base) |base| base else "",
-    };
-    defer walker.ancestors.deinit(allocator);
-    for (roots) |root| {
-        if (std.mem.eql(u8, root, "-")) {
-            try list.addPath(root);
-            continue;
-        }
-        // Explicit symlink roots are followed even without --follow, like rg.
-        const stat = std.Io.Dir.cwd().statFile(io, root, .{}) catch |err| {
-            try list.addIssue(root, err);
-            continue;
-        };
-        if (stat.kind == .directory) {
-            const dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| {
-                try list.addIssue(root, err);
-                continue;
-            };
-            defer dir.close(io);
-            try walker.visit(dir, root, "", 0);
-        } else if (stat.kind == .file) {
-            try list.addPath(root);
-        }
-    }
-    std.mem.sort([]const u8, list.paths.items, {}, struct {
-        fn less(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.less);
-    return list;
-}
-
-const Walker = struct {
-    list: *FileList,
-    io: std.Io,
-    ignore: *Ignore,
-    options: Options,
-    override_base: []const u8,
-    ancestors: std.ArrayList([:0]u8) = .empty,
-
-    fn visit(self: *Walker, dir: std.Io.Dir, path: []const u8, relative: []const u8, depth: usize) anyerror!void {
-        const allocator = self.list.allocator;
-        if (self.options.max_depth) |max| {
-            if (depth >= max) return;
-        }
-        const checkpoint = self.ignore.checkpoint();
-        defer self.ignore.restore(checkpoint);
-        const ancestor_count = self.ancestors.items.len;
-        defer while (self.ancestors.items.len > ancestor_count) {
-            allocator.free(self.ancestors.pop().?);
-        };
-
-        if (self.options.follow) {
-            const canonical = dir.realPathFileAlloc(self.io, ".", allocator) catch |err| {
-                try self.list.addIssue(path, err);
-                return;
-            };
-            errdefer allocator.free(canonical);
-            for (self.ancestors.items) |ancestor| {
-                if (std.mem.eql(u8, canonical, ancestor)) {
-                    try self.list.addIssue(path, error.SymLinkLoop);
-                    allocator.free(canonical);
-                    return;
-                }
-            }
-            try self.ancestors.append(allocator, canonical);
-        }
-
-        if (!self.options.no_ignore) {
-            for ([_][]const u8{ ".gitignore", ".ignore" }) |name| {
-                const contents = dir.readFileAlloc(self.io, name, allocator, .limited(16 * 1024 * 1024)) catch |err| {
-                    if (err != error.FileNotFound) try self.ignoreIssue(path, name, err);
-                    continue;
-                };
-                defer allocator.free(contents);
-                self.ignore.addFile(contents, relative) catch |err| {
-                    try self.ignoreIssue(path, name, err);
-                };
-            }
-        }
-        var iterator = dir.iterate();
-        while (true) {
-            const entry = (iterator.next(self.io) catch |err| {
-                try self.list.addIssue(path, err);
-                return;
-            }) orelse break;
-            const child_relative = if (relative.len == 0) try allocator.dupe(u8, entry.name) else try std.fs.path.join(allocator, &.{ relative, entry.name });
-            defer allocator.free(child_relative);
-            const child_path = try std.fs.path.join(allocator, &.{ path, entry.name });
-            var path_retained = false;
-            defer if (!path_retained) allocator.free(child_path);
-
-            var kind = entry.kind;
-            const is_symlink = kind == .sym_link;
-            if (kind == .sym_link and !self.options.follow) continue;
-            if (kind == .sym_link or kind == .unknown) {
-                const stat = dir.statFile(self.io, entry.name, .{ .follow_symlinks = self.options.follow }) catch |err| {
-                    try self.list.addIssue(child_path, err);
-                    continue;
-                };
-                kind = stat.kind;
-            }
-            // rg reports followed-link loops even when a glob or hidden rule
-            // would exclude the link. Check these before entry filtering.
-            if (is_symlink and kind == .directory) {
-                const canonical = dir.realPathFileAlloc(self.io, entry.name, allocator) catch |err| {
-                    try self.list.addIssue(child_path, err);
-                    continue;
-                };
-                defer allocator.free(canonical);
-                var loop = false;
-                for (self.ancestors.items) |ancestor| {
-                    if (std.mem.eql(u8, canonical, ancestor)) {
-                        loop = true;
-                        break;
-                    }
-                }
-                if (loop) {
-                    try self.list.addIssue(child_path, error.SymLinkLoop);
-                    continue;
-                }
-            }
-            const is_dir = kind == .directory;
-            const decision = overrideDecision(self.options.globs, overridePath(child_path, self.override_base), is_dir);
-            if (decision == .exclude) continue;
-            if (decision != .include) {
-                if (!is_dir and hasPositive(self.options.globs)) continue;
-                if (!self.options.hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
-                if (!self.options.no_ignore and self.ignore.isIgnored(child_relative, is_dir)) continue;
-            }
-
-            if (is_dir) {
-                if (self.options.max_depth) |max| {
-                    if (depth + 1 >= max) continue;
-                }
-                const child = dir.openDir(self.io, entry.name, .{ .iterate = true, .follow_symlinks = self.options.follow }) catch |err| {
-                    try self.list.addIssue(child_path, err);
-                    continue;
-                };
-                defer child.close(self.io);
-                try self.visit(child, child_path, child_relative, depth + 1);
-            } else if (kind == .file) {
-                try self.list.paths.append(allocator, child_path);
-                path_retained = true;
-            }
-        }
-    }
-
-    fn ignoreIssue(self: *Walker, path: []const u8, name: []const u8, err: anyerror) !void {
-        const file_path = try std.fs.path.join(self.list.allocator, &.{ path, name });
-        defer self.list.allocator.free(file_path);
-        try self.list.addIssue(file_path, err);
-    }
-};
-
-const Decision = enum { unmatched, include, exclude };
-
-fn overridePath(path: []const u8, base: []const u8) []const u8 {
-    var candidate = path;
-    if (std.mem.startsWith(u8, candidate, "./")) candidate = candidate[2..];
-    if (base.len > 0 and candidate.len > base.len and
-        std.mem.startsWith(u8, candidate, base) and candidate[base.len] == '/')
-    {
-        candidate = candidate[base.len + 1 ..];
-    }
-    return candidate;
-}
-
-fn hasPositive(patterns: []const []const u8) bool {
-    for (patterns) |pattern| {
-        if (!std.mem.startsWith(u8, pattern, "!")) return true;
-    }
-    return false;
-}
-
-fn overrideDecision(patterns: []const []const u8, relative: []const u8, is_dir: bool) Decision {
-    var decision: Decision = .unmatched;
-    for (patterns) |pattern| {
-        const exclude = std.mem.startsWith(u8, pattern, "!");
-        var p = if (exclude) pattern[1..] else pattern;
-        const anchored = std.mem.startsWith(u8, p, "/");
-        if (anchored) p = p[1..];
-        if (std.mem.endsWith(u8, p, "/")) {
-            if (!is_dir) continue;
-            p = p[0 .. p.len - 1];
-        }
-        const matched = glob.matches(p, relative) or
-            (!anchored and std.mem.indexOfScalar(u8, p, '/') == null and glob.matches(p, std.fs.path.basename(relative)));
-        if (matched) decision = if (exclude) .exclude else .include;
-    }
-    return decision;
-}
+const implementation = @import("filter/walker.zig");
+const model = @import("filter/walk_types.zig");
+pub const Options = model.Options;
+pub const Issue = model.Issue;
+pub const FileList = model.FileList;
+pub const collect = implementation.collect;
+const Decision = implementation.Decision;
+const overridePath = implementation.overridePath;
+const overrideDecision = implementation.overrideDecision;
 
 test "walker glob overrides preserve match order and directory-only anchors" {
     try std.testing.expectEqual(Decision.unmatched, overrideDecision(&.{"*.zig"}, "src", true));
@@ -393,4 +145,129 @@ test "walker follows links, reports loops and broken links, and releases the anc
     // Explicit files bypass globs; directory contents still obey them.
     try std.testing.expectEqual(@as(usize, 1), explicit.paths.items.len);
     try std.testing.expectEqualStrings(explicit_file, explicit.paths.items[0]);
+}
+
+test "walker requires Git for VCS rules and respects source priority across scopes" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // std.testing.tmpDir lives inside this Git repository's cache. Place the
+    // nonrepository fixture under /tmp so ancestor discovery stays enabled.
+    const external_name = try std.mem.concat(allocator, u8, &.{ "/tmp/zgrep-vcs-", &tmp.sub_path });
+    defer allocator.free(external_name);
+    try std.Io.Dir.cwd().createDir(std.testing.io, external_name, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, external_name) catch {};
+    const directory = try std.Io.Dir.cwd().openDir(std.testing.io, external_name, .{ .iterate = true });
+    defer directory.close(std.testing.io);
+    const root = try directory.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    try testFile(directory, ".gitignore", "vcs-only.txt\n");
+    try testFile(directory, "vcs-only.txt", "needle\n");
+    var outside = try collect(allocator, std.testing.io, &.{root}, .{ .parents = false });
+    defer outside.deinit();
+    try std.testing.expect(testHasPath(&outside, root, "vcs-only.txt"));
+    var forced = try collect(allocator, std.testing.io, &.{root}, .{ .parents = false, .require_git = false });
+    defer forced.deinit();
+    try std.testing.expect(!testHasPath(&forced, root, "vcs-only.txt"));
+    try directory.createDirPath(std.testing.io, ".git");
+    try testFile(directory, ".ignore", "!keep.txt\n");
+    try testFile(directory, "src/.gitignore", "keep.txt\n");
+    try testFile(directory, "src/keep.txt", "needle\n");
+    var repository = try collect(allocator, std.testing.io, &.{root}, .{});
+    defer repository.deinit();
+    try std.testing.expect(!testHasPath(&repository, root, "vcs-only.txt"));
+    try std.testing.expect(testHasPath(&repository, root, "src/keep.txt"));
+}
+
+test "walker parent Git discovery survives parent-rule disable and nested barriers" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    try tmp.dir.createDirPath(std.testing.io, "src/nested/.git");
+    try testFile(tmp.dir, ".gitignore", "parent.txt\n*.tmp\n");
+    try testFile(tmp.dir, "src/.gitignore", "local.txt\n");
+    try testFile(tmp.dir, "src/parent.txt", "needle\n");
+    try testFile(tmp.dir, "src/local.txt", "needle\n");
+    try testFile(tmp.dir, "src/nested/keep.tmp", "needle\n");
+    const src = try std.fs.path.join(allocator, &.{ root, "src" });
+    defer allocator.free(src);
+    var normal = try collect(allocator, std.testing.io, &.{src}, .{});
+    defer normal.deinit();
+    try std.testing.expect(!testHasPath(&normal, src, "parent.txt"));
+    try std.testing.expect(testHasPath(&normal, src, "nested/keep.tmp"));
+    var no_parent_rules = try collect(allocator, std.testing.io, &.{src}, .{ .parents = false });
+    defer no_parent_rules.deinit();
+    try std.testing.expect(testHasPath(&no_parent_rules, src, "parent.txt"));
+    try std.testing.expect(!testHasPath(&no_parent_rules, src, "local.txt"));
+}
+
+test "walker types whitelist hidden entries but ignore rejection still wins" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    for ([_][]const u8{ ".hidden.zig", "ignored.zig", "main.rs" }) |path| try testFile(tmp.dir, path, "needle\n");
+    try testFile(tmp.dir, ".ignore", "ignored.zig\n");
+    var matcher = try @import("types.zig").Types.init(allocator);
+    defer matcher.deinit();
+    try matcher.select("zig", false);
+    try matcher.validateSelections();
+    var selected = try collect(allocator, std.testing.io, &.{root}, .{ .types = &matcher });
+    defer selected.deinit();
+    try std.testing.expect(testHasPath(&selected, root, ".hidden.zig"));
+    try std.testing.expect(!testHasPath(&selected, root, "ignored.zig"));
+    try std.testing.expect(!testHasPath(&selected, root, "main.rs"));
+    var overridden = try collect(allocator, std.testing.io, &.{root}, .{ .types = &matcher, .globs = &.{ "ignored.zig", "*.rs" } });
+    defer overridden.deinit();
+    try std.testing.expect(testHasPath(&overridden, root, "ignored.zig"));
+    try std.testing.expect(testHasPath(&overridden, root, "main.rs"));
+}
+
+fn allocationWalk(allocator: std.mem.Allocator, root: []const u8) !void {
+    var files = try collect(allocator, std.testing.io, &.{root}, .{});
+    defer files.deinit();
+    try std.testing.expect(testHasPath(&files, root, "keep.txt"));
+    try std.testing.expectEqual(@as(usize, 1), files.issues.items.len);
+    try std.testing.expectEqual(@as(?usize, 2), files.issues.items[0].line);
+    try std.testing.expect(!files.issues.items[0].fatal);
+}
+
+test "walker releases ancestors and partial warning metadata on allocation failures" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    try testFile(tmp.dir, ".ignore", "ignored.txt\n[z-a]\n");
+    try testFile(tmp.dir, "keep.txt", "needle\n");
+    try testFile(tmp.dir, "ignored.txt", "needle\n");
+    try std.testing.checkAllAllocationFailures(allocator, allocationWalk, .{root});
+}
+
+test "walker sorted traversal keeps root order and sorts directory components" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    try testFile(tmp.dir, "lib/code.py", "needle\n");
+    try testFile(tmp.dir, "lib.py", "needle\n");
+    try testFile(tmp.dir, "z.txt", "needle\n");
+    var entries = try collect(allocator, std.testing.io, &.{root}, .{});
+    defer entries.deinit();
+    try std.testing.expect(std.mem.endsWith(u8, entries.paths.items[0], "/lib/code.py"));
+    try std.testing.expect(std.mem.endsWith(u8, entries.paths.items[1], "/lib.py"));
+    const z = try std.fs.path.join(allocator, &.{ root, "z.txt" });
+    defer allocator.free(z);
+    const python = try std.fs.path.join(allocator, &.{ root, "lib.py" });
+    defer allocator.free(python);
+    var explicit = try collect(allocator, std.testing.io, &.{ z, python }, .{});
+    defer explicit.deinit();
+    try std.testing.expectEqualStrings(z, explicit.paths.items[0]);
+    try std.testing.expectEqualStrings(python, explicit.paths.items[1]);
 }

@@ -1,0 +1,329 @@
+//! Directory filtering, scoped ignore loading and Git boundary discovery.
+const std = @import("std");
+const ignore_mod = @import("../ignore.zig");
+const Ignore = ignore_mod.Ignore;
+const glob = @import("../glob.zig");
+const git = @import("git.zig");
+const types = @import("walk_types.zig");
+
+pub fn collect(allocator: std.mem.Allocator, io: std.Io, roots: []const []const u8, options: types.Options) !types.FileList {
+    var list: types.FileList = .{ .allocator = allocator };
+    errdefer list.deinit();
+    if (options.glob_case_insensitive.len != 0 and options.glob_case_insensitive.len != options.globs.len) return error.InvalidGlobConfiguration;
+    for (options.globs, 0..) |pattern, i| {
+        try glob.validateOptions(if (std.mem.startsWith(u8, pattern, "!")) pattern[1..] else pattern, .{
+            .allow_unclosed_class = false,
+            .case_insensitive = options.glob_case_insensitive.len != 0 and options.glob_case_insensitive[i],
+        });
+    }
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(cwd);
+    var ignore = Ignore.init(allocator);
+    defer ignore.deinit();
+    ignore.ignore_file_case_insensitive = options.ignore_file_case_insensitive;
+    var walker = Walker{ .list = &list, .io = io, .ignore = &ignore, .options = options, .cwd = cwd };
+    defer walker.ancestors.deinit(allocator);
+    if (!options.no_ignore and options.git_global) {
+        if (try git.globalExcludePath(allocator, io, options.environment)) |path| {
+            defer allocator.free(path);
+            try walker.readIgnore(path, cwd, .git_global, true);
+        }
+    }
+    // Explicit ignore files remain active under --no-ignore and have the
+    // lowest file-source priority, independently of their load order.
+    for (options.ignore_files) |path| try walker.readIgnore(path, cwd, .explicit, false);
+    const base_checkpoint = ignore.checkpoint();
+    for (roots) |root| {
+        defer ignore.restore(base_checkpoint);
+        defer walker.clearAncestors();
+        if (std.mem.eql(u8, root, "-")) {
+            try list.addPath(root);
+            continue;
+        }
+        const stat = std.Io.Dir.cwd().statFile(io, root, .{}) catch |err| {
+            try list.addIssue(root, err);
+            continue;
+        };
+        if (stat.kind == .directory) {
+            const dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| {
+                try list.addIssue(root, err);
+                continue;
+            };
+            defer dir.close(io);
+            const absolute: [:0]u8 = dir.realPathFileAlloc(io, ".", allocator) catch blk: {
+                const resolved = try std.fs.path.resolve(allocator, &.{ cwd, root });
+                defer allocator.free(resolved);
+                break :blk try allocator.dupeZ(u8, resolved);
+            };
+            defer allocator.free(absolute);
+            const git_root = try walker.loadParents(absolute);
+            try walker.visit(dir, root, absolute, 0, git_root);
+        } else if (stat.kind == .file) {
+            // Depth-zero files bypass every filter, including file types.
+            try list.addPath(root);
+        }
+    }
+    // Root arguments retain their order. Directory entries are sorted before
+    // descending so a directory "lib" precedes its sibling file "lib.py".
+    return list;
+}
+
+const Walker = struct {
+    list: *types.FileList,
+    io: std.Io,
+    ignore: *Ignore,
+    options: types.Options,
+    cwd: []const u8,
+    ancestors: std.ArrayList([:0]u8) = .empty,
+    parent_paths: std.ArrayList([]u8) = .empty,
+
+    fn clearAncestors(self: *Walker) void {
+        for (self.ancestors.items) |path| self.list.allocator.free(path);
+        self.ancestors.clearRetainingCapacity();
+        for (self.parent_paths.items) |path| self.list.allocator.free(path);
+        self.parent_paths.deinit(self.list.allocator);
+        self.parent_paths = .empty;
+    }
+
+    fn loadParents(self: *Walker, root: []const u8) !?[]const u8 {
+        if (self.options.no_ignore and !self.options.follow) return null;
+        if (!self.options.parents and !self.options.git_ignore and !self.options.git_global and !self.options.git_exclude and !self.options.follow) return null;
+        var parent = std.fs.path.dirname(root);
+        while (parent) |path| {
+            const owned = try self.list.allocator.dupe(u8, path);
+            errdefer self.list.allocator.free(owned);
+            try self.parent_paths.append(self.list.allocator, owned);
+            if (std.mem.eql(u8, path, "/")) break;
+            parent = std.fs.path.dirname(path);
+        }
+        var git_root: ?[]const u8 = null;
+        var index = self.parent_paths.items.len;
+        while (index > 0) {
+            index -= 1;
+            const path = self.parent_paths.items[index];
+            if (self.options.follow) {
+                const owned = try self.list.allocator.dupeZ(u8, path);
+                errdefer self.list.allocator.free(owned);
+                try self.ancestors.append(self.list.allocator, owned);
+            }
+            if (self.options.no_ignore) continue;
+            const dir = std.Io.Dir.cwd().openDir(self.io, path, .{}) catch |err| {
+                try self.list.addWarning(path, err, null);
+                continue;
+            };
+            defer dir.close(self.io);
+            git_root = try self.enterDirectory(dir, path, git_root, self.options.parents);
+        }
+        return git_root;
+    }
+
+    fn enterDirectory(self: *Walker, dir: std.Io.Dir, absolute: []const u8, parent_git: ?[]const u8, load_rules: bool) !?[]const u8 {
+        var git_root = parent_git;
+        var marker_kind: ?std.Io.File.Kind = null;
+        if (!self.options.no_ignore and (self.options.git_ignore or self.options.git_global or self.options.git_exclude)) {
+            const marker = dir.statFile(self.io, ".git", .{ .follow_symlinks = false }) catch |err| blk: {
+                if (err != error.FileNotFound) {
+                    const path = try std.fs.path.join(self.list.allocator, &.{ absolute, ".git" });
+                    defer self.list.allocator.free(path);
+                    try self.list.addWarning(path, err, null);
+                }
+                break :blk null;
+            };
+            if (marker) |stat| {
+                if (stat.kind == .file or stat.kind == .directory) {
+                    git_root = absolute;
+                    marker_kind = stat.kind;
+                }
+            }
+        }
+        if (!load_rules or self.options.no_ignore) return git_root;
+        if (self.options.ignore) try self.readNamed(absolute, ".ignore", .ignore);
+        for (self.options.custom_ignore_filenames) |name| try self.readNamed(absolute, name, .custom);
+        if (self.options.git_ignore) try self.readNamed(absolute, ".gitignore", .gitignore);
+        if (marker_kind) |kind| {
+            if (self.options.git_exclude) {
+                const common = git.commonDirectory(self.list.allocator, self.io, absolute, kind, self.cwd) catch |err| blk: {
+                    const path = try std.fs.path.join(self.list.allocator, &.{ absolute, ".git" });
+                    defer self.list.allocator.free(path);
+                    try self.list.addWarning(path, err, null);
+                    break :blk null;
+                };
+                if (common) |git_dir| {
+                    defer self.list.allocator.free(git_dir);
+                    const path = try std.fs.path.join(self.list.allocator, &.{ git_dir, "info/exclude" });
+                    defer self.list.allocator.free(path);
+                    try self.readIgnore(path, absolute, .git_exclude, true);
+                }
+            }
+        }
+        return git_root;
+    }
+
+    fn readNamed(self: *Walker, base: []const u8, name: []const u8, source: ignore_mod.Source) !void {
+        const path = try std.fs.path.join(self.list.allocator, &.{ base, name });
+        defer self.list.allocator.free(path);
+        try self.readIgnore(path, base, source, true);
+    }
+
+    fn readIgnore(self: *Walker, path: []const u8, base: []const u8, source: ignore_mod.Source, optional: bool) !void {
+        const contents = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.list.allocator, .limited(16 * 1024 * 1024)) catch |err| {
+            if (err != error.FileNotFound or !optional) try self.list.addWarning(path, err, null);
+            return;
+        };
+        defer self.list.allocator.free(contents);
+        var report = try self.ignore.addFileWithSourceReport(contents, base, source);
+        defer report.deinit();
+        for (report.invalid_lines.items) |invalid| {
+            // ripgrep silently drops invalid UTF-8 lines; malformed globs
+            // produce a warning while valid rules remain usable.
+            if (invalid.err != error.InvalidUtf8) try self.list.addWarning(path, invalid.err, invalid.line);
+        }
+    }
+
+    fn visit(self: *Walker, dir: std.Io.Dir, path: []const u8, absolute: []const u8, depth: usize, parent_git: ?[]const u8) anyerror!void {
+        const allocator = self.list.allocator;
+        if (self.options.max_depth) |max| {
+            if (depth >= max) return;
+        }
+        const checkpoint = self.ignore.checkpoint();
+        defer self.ignore.restore(checkpoint);
+        const ancestor_count = self.ancestors.items.len;
+        defer while (self.ancestors.items.len > ancestor_count) allocator.free(self.ancestors.pop().?);
+        if (self.options.follow) {
+            const canonical = dir.realPathFileAlloc(self.io, ".", allocator) catch |err| {
+                try self.list.addIssue(path, err);
+                return;
+            };
+            errdefer allocator.free(canonical);
+            for (self.ancestors.items) |ancestor| {
+                if (std.mem.eql(u8, canonical, ancestor)) {
+                    try self.list.addIssue(path, error.SymLinkLoop);
+                    allocator.free(canonical);
+                    return;
+                }
+            }
+            try self.ancestors.append(allocator, canonical);
+        }
+        const git_root = try self.enterDirectory(dir, absolute, parent_git, true);
+        const Entry = struct { name: []u8, kind: std.Io.File.Kind };
+        var entries: std.ArrayList(Entry) = .empty;
+        defer {
+            for (entries.items) |entry| allocator.free(entry.name);
+            entries.deinit(allocator);
+        }
+        var iterator = dir.iterate();
+        while (true) {
+            const entry = (iterator.next(self.io) catch |err| {
+                try self.list.addIssue(path, err);
+                break;
+            }) orelse break;
+            const name = try allocator.dupe(u8, entry.name);
+            errdefer allocator.free(name);
+            try entries.append(allocator, .{ .name = name, .kind = entry.kind });
+        }
+        std.mem.sort(Entry, entries.items, {}, struct {
+            fn less(_: void, a: Entry, b: Entry) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
+        for (entries.items) |entry| {
+            const child_path = try std.fs.path.join(allocator, &.{ path, entry.name });
+            var retained = false;
+            defer if (!retained) allocator.free(child_path);
+            const child_absolute = try std.fs.path.join(allocator, &.{ absolute, entry.name });
+            defer allocator.free(child_absolute);
+            var kind = entry.kind;
+            const is_symlink = kind == .sym_link;
+            if (is_symlink and !self.options.follow) continue;
+            if (is_symlink or kind == .unknown) {
+                const stat = dir.statFile(self.io, entry.name, .{ .follow_symlinks = self.options.follow }) catch |err| {
+                    try self.list.addIssue(child_path, err);
+                    continue;
+                };
+                kind = stat.kind;
+            }
+            if (is_symlink and kind == .directory) {
+                const canonical = dir.realPathFileAlloc(self.io, entry.name, allocator) catch |err| {
+                    try self.list.addIssue(child_path, err);
+                    continue;
+                };
+                defer allocator.free(canonical);
+                var loop = false;
+                for (self.ancestors.items) |ancestor| {
+                    if (std.mem.eql(u8, canonical, ancestor)) {
+                        loop = true;
+                        break;
+                    }
+                }
+                if (loop) {
+                    try self.list.addIssue(child_path, error.SymLinkLoop);
+                    continue;
+                }
+            }
+            const is_dir = kind == .directory;
+            const decision = try overrideConfigured(self.options.globs, self.options.glob_case_insensitive, overridePath(child_path, self.cwd), is_dir);
+            if (decision == .exclude) continue;
+            if (decision != .include) {
+                if (!is_dir and hasPositive(self.options.globs)) continue;
+                const ignored = if (git_root == null and !self.options.require_git) self.ignore.matched(child_absolute, is_dir) else self.ignore.matchedWithGit(child_absolute, is_dir, git_root);
+                if (ignored == .ignore) continue;
+                var whitelisted = ignored == .whitelist;
+                if (!is_dir) {
+                    if (self.options.types) |matcher| {
+                        const type_match = matcher.matched(child_path);
+                        if (type_match == .ignore) continue;
+                        whitelisted = whitelisted or type_match == .whitelist;
+                    }
+                }
+                if (!whitelisted and !self.options.hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
+            }
+            if (is_dir) {
+                if (self.options.max_depth) |max| {
+                    if (depth + 1 >= max) continue;
+                }
+                const child = dir.openDir(self.io, entry.name, .{ .iterate = true, .follow_symlinks = self.options.follow }) catch |err| {
+                    try self.list.addIssue(child_path, err);
+                    continue;
+                };
+                defer child.close(self.io);
+                try self.visit(child, child_path, child_absolute, depth + 1, git_root);
+            } else if (kind == .file) {
+                try self.list.paths.append(allocator, child_path);
+                retained = true;
+            }
+        }
+    }
+};
+
+pub const Decision = enum { unmatched, include, exclude };
+pub fn overridePath(path: []const u8, base: []const u8) []const u8 {
+    var candidate = path;
+    if (std.mem.startsWith(u8, candidate, "./")) candidate = candidate[2..];
+    if (base.len > 0 and candidate.len > base.len and std.mem.startsWith(u8, candidate, base) and candidate[base.len] == '/') candidate = candidate[base.len + 1 ..];
+    return candidate;
+}
+fn hasPositive(patterns: []const []const u8) bool {
+    for (patterns) |pattern| if (!std.mem.startsWith(u8, pattern, "!")) return true;
+    return false;
+}
+pub fn overrideDecision(patterns: []const []const u8, relative: []const u8, is_dir: bool) Decision {
+    return overrideConfigured(patterns, &.{}, relative, is_dir) catch .exclude;
+}
+fn overrideConfigured(patterns: []const []const u8, cases: []const bool, relative: []const u8, is_dir: bool) !Decision {
+    var decision: Decision = .unmatched;
+    for (patterns, 0..) |pattern, index| {
+        const exclude = std.mem.startsWith(u8, pattern, "!");
+        var p = if (exclude) pattern[1..] else pattern;
+        const anchored = std.mem.startsWith(u8, p, "/");
+        if (anchored) p = p[1..];
+        if (std.mem.endsWith(u8, p, "/")) {
+            if (!is_dir) continue;
+            p = p[0 .. p.len - 1];
+        }
+        const options = glob.Options{ .allow_unclosed_class = false, .case_insensitive = cases.len != 0 and cases[index] };
+        const matched = try glob.matchesWithOptions(p, relative, options) or
+            (!anchored and std.mem.indexOfScalar(u8, p, '/') == null and try glob.matchesWithOptions(p, std.fs.path.basename(relative), options));
+        if (matched) decision = if (exclude) .exclude else .include;
+    }
+    return decision;
+}

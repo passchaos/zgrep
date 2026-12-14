@@ -4,8 +4,49 @@
 const std = @import("std");
 const glob = @import("glob.zig");
 
+/// Ignore-file origins. `explicit` means --ignore-file, whose priority is
+/// lower than Git global files; command-line -g overrides belong to the walker.
+pub const Source = enum {
+    git_global,
+    git_exclude,
+    gitignore,
+    ignore,
+    custom,
+    explicit,
+
+    pub fn isGit(self: Source) bool {
+        return switch (self) {
+            .git_global, .git_exclude, .gitignore => true,
+            .ignore, .custom, .explicit => false,
+        };
+    }
+};
+
+/// A whitelist is distinct from no matching rule, so the walker can let an
+/// explicitly included hidden entry through its default hidden-file filter.
+pub const Decision = enum { none, ignore, whitelist };
+
+pub const InvalidLine = struct {
+    /// One-based line number in the supplied file contents.
+    line: usize,
+    err: anyerror,
+};
+
+/// Owned diagnostics from a partial addition. Rule storage remains owned by
+/// Ignore; this report can be freed independently of checkpoints/restoration.
+pub const AddReport = struct {
+    allocator: std.mem.Allocator,
+    invalid_lines: std.ArrayList(InvalidLine) = .empty,
+
+    pub fn deinit(self: *AddReport) void {
+        self.invalid_lines.deinit(self.allocator);
+        self.* = undefined;
+    }
+};
+
 pub const Ignore = struct {
     allocator: std.mem.Allocator,
+    ignore_file_case_insensitive: bool = false,
     files: std.ArrayList(File) = .empty,
     rules: std.ArrayList(Rule) = .empty,
 
@@ -18,6 +59,8 @@ pub const Ignore = struct {
     const Rule = struct {
         pattern: []const u8,
         base: []const u8,
+        source: Source,
+        scope_depth: usize,
         negated: bool,
         directory_only: bool,
         basename_only: bool,
@@ -51,10 +94,31 @@ pub const Ignore = struct {
         }
     }
 
-    /// Copy both arguments and append rules in file order. `base` is the
-    /// directory containing this file, relative to the walk root. An empty
-    /// string or `.` denotes the root. Addition is atomic on any error.
+    /// Add a conventional .ignore file. Both buffers are copied. Use
+    /// `addFileWithSource` to distinguish other ignore-file origins.
     pub fn addFile(self: *Ignore, contents: []const u8, base: []const u8) !void {
+        return self.addFileWithSource(contents, base, .ignore);
+    }
+
+    /// Copy both arguments and append rules in file order. `base` is the
+    /// containing directory, represented consistently with matched paths.
+    /// Root-relative and absolute lexical paths are supported. An empty string
+    /// or `.` denotes a relative root, while `/` retains an absolute root.
+    /// Any error rolls back the entire addition, including source metadata.
+    pub fn addFileWithSource(self: *Ignore, contents: []const u8, base: []const u8, source: Source) !void {
+        return self.addFileImpl(contents, base, source, null);
+    }
+
+    /// Retain valid lines and report invalid glob lines, like ripgrep's file
+    /// loader. Allocation failures still roll back this entire addition.
+    pub fn addFileWithSourceReport(self: *Ignore, contents: []const u8, base: []const u8, source: Source) !AddReport {
+        var report: AddReport = .{ .allocator = self.allocator };
+        errdefer report.deinit();
+        try self.addFileImpl(contents, base, source, &report);
+        return report;
+    }
+
+    fn addFileImpl(self: *Ignore, contents: []const u8, base: []const u8, source: Source, report: ?*AddReport) !void {
         const owned_contents = try self.allocator.dupe(u8, contents);
         errdefer self.allocator.free(owned_contents);
         const owned_base = try self.allocator.dupe(u8, normalize(base));
@@ -64,11 +128,22 @@ pub const Ignore = struct {
 
         var lines = std.mem.splitScalar(u8, owned_contents, '\n');
         var first_line = true;
+        var line_number: usize = 0;
         while (lines.next()) |raw_line| {
+            line_number += 1;
             var line: []const u8 = raw_line;
             if (first_line and std.mem.startsWith(u8, line, "\xef\xbb\xbf")) line = line[3..];
             first_line = false;
             if (std.mem.endsWith(u8, line, "\r")) line = line[0 .. line.len - 1];
+            // ripgrep's file reader rejects an invalid UTF-8 physical line
+            // before interpreting comments or rules, then continues reading.
+            if (!std.unicode.utf8ValidateSlice(line)) {
+                if (report) |partial| {
+                    try partial.invalid_lines.append(self.allocator, .{ .line = line_number, .err = error.InvalidUtf8 });
+                    continue;
+                }
+                return error.InvalidUtf8;
+            }
             if (line.len == 0 or line[0] == '#') continue;
             line = trimTrailingSpaces(line);
             if (line.len == 0) continue;
@@ -92,10 +167,18 @@ pub const Ignore = struct {
                 if (std.mem.endsWith(u8, line, "\\")) line = line[0 .. line.len - 1];
             }
             if (line.len == 0) continue;
-            try glob.validate(line);
+            self.validatePattern(line, source) catch |err| {
+                if (report) |partial| {
+                    try partial.invalid_lines.append(self.allocator, .{ .line = line_number, .err = err });
+                    continue;
+                }
+                return err;
+            };
             try self.rules.append(self.allocator, .{
                 .pattern = line,
                 .base = owned_base,
+                .source = source,
+                .scope_depth = scopeDepth(owned_base),
                 .negated = negated,
                 .directory_only = directory_only,
                 .basename_only = !anchored and std.mem.indexOfScalar(u8, line, '/') == null,
@@ -108,38 +191,132 @@ pub const Ignore = struct {
         });
     }
 
-    /// Match a root-relative entry. Later matching rules win, including rules
-    /// added by deeper scopes. This method allocates no memory. A negative
-    /// result for a child does not make an ignored parent traversable.
-    pub fn isIgnored(self: *const Ignore, relative_path: []const u8, is_dir: bool) bool {
-        const path = normalize(relative_path);
-        if (path.len == 0) return false;
+    fn sourceCaseInsensitive(self: *const Ignore, source: Source) bool {
+        return switch (source) {
+            .explicit => false,
+            .git_global, .git_exclude, .gitignore, .ignore, .custom => self.ignore_file_case_insensitive,
+        };
+    }
+
+    fn validatePattern(self: *const Ignore, pattern: []const u8, source: Source) !void {
+        if (comptime @hasDecl(glob, "validateOptions")) {
+            return glob.validateOptions(pattern, .{
+                .case_insensitive = self.sourceCaseInsensitive(source),
+                .allow_unclosed_class = true,
+            });
+        }
+        return glob.validate(pattern);
+    }
+
+    /// Match without a repository barrier. Priority is source first, deeper
+    /// scope second, and later file/line third. No matching allocation occurs.
+    pub fn matched(self: *const Ignore, path: []const u8, is_dir: bool) Decision {
+        return self.matchedImpl(path, is_dir, null, false);
+    }
+
+    /// Match with the nearest repository's lexical root. Null disables Git
+    /// sources. Gitignore/exclude rules above this root are excluded; global
+    /// rules remain eligible for entries inside the repository, even when
+    /// their own scope base is an ancestor. Non-Git sources always participate.
+    pub fn matchedWithGit(self: *const Ignore, path: []const u8, is_dir: bool, git_base: ?[]const u8) Decision {
+        return self.matchedImpl(path, is_dir, if (git_base) |base| normalize(base) else null, true);
+    }
+
+    /// A child whitelist does not make an ignored parent traversable. The
+    /// caller must prune ignored directories before encountering their children.
+    pub fn isIgnored(self: *const Ignore, path: []const u8, is_dir: bool) bool {
+        return self.matched(path, is_dir) == .ignore;
+    }
+
+    fn matchedImpl(self: *const Ignore, raw_path: []const u8, is_dir: bool, git_base: ?[]const u8, filter_git: bool) Decision {
+        const path = normalize(raw_path);
+        if (path.len == 0) return .none;
+        var best: ?Rule = null;
+        var decision: Decision = .none;
         var i = self.rules.items.len;
         while (i > 0) {
             i -= 1;
             const rule = self.rules.items[i];
             if (rule.directory_only and !is_dir) continue;
-            var candidate = path;
-            if (rule.base.len > 0) {
-                if (path.len <= rule.base.len or !std.mem.startsWith(u8, path, rule.base)) continue;
-                if (path[rule.base.len] != '/') continue;
-                candidate = path[rule.base.len + 1 ..];
+            if (filter_git and rule.source.isGit()) {
+                const root = git_base orelse continue;
+                if (!contains(root, path)) continue;
+                if (rule.source != .git_global and !contains(root, rule.base)) continue;
             }
+            if (best) |previous| {
+                if (sourcePriority(rule.source) < sourcePriority(previous.source)) continue;
+                if (rule.source == previous.source and rule.scope_depth <= previous.scope_depth) continue;
+            }
+            var candidate = relativeTo(path, rule.base) orelse switch (rule.source) {
+                // ripgrep's global/explicit matchers are rooted at cwd, but
+                // still match complete paths when a search root is outside it.
+                .git_global, .explicit => path,
+                .gitignore, .git_exclude, .ignore, .custom => continue,
+            };
             if (rule.basename_only) {
                 if (std.mem.lastIndexOfScalar(u8, candidate, '/')) |slash| candidate = candidate[slash + 1 ..];
             }
-            if (glob.matches(rule.pattern, candidate)) return !rule.negated;
+            const matches = if (comptime @hasDecl(glob, "matchesWithOptions"))
+                glob.matchesWithOptions(rule.pattern, candidate, .{
+                    .case_insensitive = self.sourceCaseInsensitive(rule.source),
+                    .allow_unclosed_class = true,
+                }) catch false
+            else
+                glob.matches(rule.pattern, candidate);
+            if (matches) {
+                best = rule;
+                decision = if (rule.negated) .whitelist else .ignore;
+            }
         }
-        return false;
+        return decision;
     }
 };
 
 fn normalize(raw_path: []const u8) []const u8 {
     var path = raw_path;
     while (std.mem.startsWith(u8, path, "./")) path = path[2..];
-    while (std.mem.endsWith(u8, path, "/")) path = path[0 .. path.len - 1];
+    while (path.len > 1 and std.mem.endsWith(u8, path, "/")) path = path[0 .. path.len - 1];
     if (std.mem.eql(u8, path, ".")) return "";
     return path;
+}
+
+fn sourcePriority(source: Source) u8 {
+    return switch (source) {
+        .explicit => 0,
+        .git_global => 1,
+        .git_exclude => 2,
+        .gitignore => 3,
+        .ignore => 4,
+        .custom => 5,
+    };
+}
+
+fn scopeDepth(base: []const u8) usize {
+    var depth: usize = 0;
+    var in_component = false;
+    for (base) |byte| {
+        if (byte == '/') {
+            in_component = false;
+        } else if (!in_component) {
+            depth += 1;
+            in_component = true;
+        }
+    }
+    return depth;
+}
+
+fn relativeTo(path: []const u8, base: []const u8) ?[]const u8 {
+    if (base.len == 0) return path;
+    if (std.mem.eql(u8, base, "/")) {
+        if (path.len <= 1 or path[0] != '/') return null;
+        return path[1..];
+    }
+    if (path.len <= base.len or !std.mem.startsWith(u8, path, base) or path[base.len] != '/') return null;
+    return path[base.len + 1 ..];
+}
+
+fn contains(base: []const u8, path: []const u8) bool {
+    return std.mem.eql(u8, base, path) or relativeTo(path, base) != null;
 }
 
 fn trimTrailingSpaces(line: []const u8) []const u8 {
@@ -263,4 +440,225 @@ test "negated descendants depend on pruning their ignored parent" {
     try ignore.addFile("!build/\n", "");
     try std.testing.expect(!ignore.isIgnored("build", true));
     try std.testing.expect(!ignore.isIgnored("build/keep.txt", false));
+}
+
+test "ignore source priority outranks scope depth and insertion order" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("*.tmp\n", "/repo", .ignore);
+    try ignore.addFileWithSource("!*.tmp\n", "/repo/src/deep", .gitignore);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/src/deep/a.tmp", false));
+    try ignore.addFileWithSource("!*.tmp\n", "/repo", .custom);
+    try ignore.addFileWithSource("*.tmp\n", "/repo/src/deep", .explicit);
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/src/deep/a.tmp", false));
+
+    const sources = [_]Source{ .explicit, .git_global, .git_exclude, .gitignore, .ignore, .custom };
+    for (sources[0 .. sources.len - 1], sources[1..]) |lower, higher| {
+        var pair = Ignore.init(std.testing.allocator);
+        defer pair.deinit();
+        // Insert lower priority last and closer to the candidate.
+        try pair.addFileWithSource("!entry\n", "/repo", higher);
+        try pair.addFileWithSource("entry\n", "/repo/src", lower);
+        try std.testing.expectEqual(Decision.whitelist, pair.matched("/repo/src/entry", false));
+    }
+}
+
+test "same-source depth outranks later outer files and same-base later lines win" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("!keep.tmp\n", "/repo/src", .ignore);
+    try ignore.addFileWithSource("*.tmp\n", "/repo", .ignore);
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/src/keep.tmp", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/keep.tmp", false));
+    const position = ignore.checkpoint();
+    try ignore.addFileWithSource("keep.tmp\n!keep.tmp\nkeep.tmp\n", "/repo/src", .ignore);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/src/keep.tmp", false));
+    ignore.restore(position);
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/src/keep.tmp", false));
+}
+
+test "tri-state decisions distinguish hidden whitelists and unmatched entries" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("!.hidden\n!.private/\n", "/repo", .ignore);
+    try std.testing.expectEqual(Decision.none, ignore.matched("/repo/.other", false));
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/.hidden", false));
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/.private", true));
+    try std.testing.expectEqual(Decision.none, ignore.matched("/repo/.private", false));
+    try std.testing.expect(!ignore.isIgnored("/repo/.hidden", false));
+    try ignore.addFileWithSource(".hidden\n", "/repo", .custom);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/.hidden", false));
+}
+
+test "nearest Git root limits Git sources but preserves non-Git and global rules" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("outer.tmp\n", "/repo", .gitignore);
+    try ignore.addFileWithSource("inner.tmp\n", "/repo/sub", .gitignore);
+    try ignore.addFileWithSource("outer.exclude\n", "/repo", .git_exclude);
+    try ignore.addFileWithSource("inner.exclude\n", "/repo/sub", .git_exclude);
+    try ignore.addFileWithSource("global.tmp\n", "/", .git_global);
+    try ignore.addFileWithSource("non-git.tmp\n", "/repo", .ignore);
+    try ignore.addFileWithSource("explicit.tmp\n", "/repo", .explicit);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/sub/outer.tmp", false));
+    try std.testing.expectEqual(Decision.none, ignore.matchedWithGit("/repo/sub/outer.tmp", false, "/repo/sub"));
+    try std.testing.expectEqual(Decision.ignore, ignore.matchedWithGit("/repo/sub/inner.tmp", false, "/repo/sub"));
+    try std.testing.expectEqual(Decision.none, ignore.matchedWithGit("/repo/sub/outer.exclude", false, "/repo/sub"));
+    try std.testing.expectEqual(Decision.ignore, ignore.matchedWithGit("/repo/sub/inner.exclude", false, "/repo/sub"));
+    try std.testing.expectEqual(Decision.ignore, ignore.matchedWithGit("/repo/sub/global.tmp", false, "/repo/sub"));
+    try std.testing.expectEqual(Decision.none, ignore.matchedWithGit("/other/global.tmp", false, "/repo/sub"));
+    try std.testing.expectEqual(Decision.none, ignore.matchedWithGit("/repo/sub/global.tmp", false, null));
+    try std.testing.expectEqual(Decision.none, ignore.matchedWithGit("/repo/sub/inner.tmp", false, null));
+    try std.testing.expectEqual(Decision.ignore, ignore.matchedWithGit("/repo/sub/non-git.tmp", false, null));
+    try std.testing.expectEqual(Decision.ignore, ignore.matchedWithGit("/repo/sub/explicit.tmp", false, null));
+    try std.testing.expectEqual(Decision.ignore, ignore.matchedWithGit("/repo/sub/outer.tmp", false, "/repo"));
+    try std.testing.expectEqual(Decision.none, ignore.matchedWithGit("/repo/sub/inner.tmp", false, "/repos"));
+}
+
+test "absolute slash root retains its scope and anchors" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("/etc/secret\n/cache/\n*.tmp\n", "/", .ignore);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/etc/secret", false));
+    try std.testing.expectEqual(Decision.none, ignore.matched("/deep/etc/secret", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/cache/", true));
+    try std.testing.expectEqual(Decision.none, ignore.matched("/deep/cache", true));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/a/b.tmp", false));
+    try std.testing.expectEqual(Decision.none, ignore.matched("etc/secret", false));
+    try std.testing.expectEqual(Decision.none, ignore.matched("/", true));
+}
+
+test "global and explicit basename rules apply outside their lexical matcher base" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("*.tmp\n/cwd-only\n", "/cwd", .git_global);
+    try ignore.addFileWithSource("*.log\n/cwd-only-explicit\n", "/cwd", .explicit);
+    try ignore.addFileWithSource("*.local\n", "/cwd", .ignore);
+    try std.testing.expectEqual(Decision.ignore, ignore.matchedWithGit("/outside/repo/a.tmp", false, "/outside/repo"));
+    try std.testing.expectEqual(Decision.ignore, ignore.matchedWithGit("/outside/repo/a.log", false, null));
+    try std.testing.expectEqual(Decision.none, ignore.matched("/outside/repo/a.local", false));
+    try std.testing.expectEqual(Decision.none, ignore.matched("/outside/repo/cwd-only", false));
+    try std.testing.expectEqual(Decision.none, ignore.matched("/outside/repo/cwd-only-explicit", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/cwd/cwd-only", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/cwd/cwd-only-explicit", false));
+}
+
+test "ignore-file case-insensitive matching preserves literal and range semantics" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    ignore.ignore_file_case_insensitive = true;
+    try ignore.addFileWithSource("*.TMP\n/[a-c].LOG\n!keep.tmp\n", "/repo", .ignore);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/FILE.tmp", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/B.log", false));
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/KEEP.TMP", false));
+}
+
+test "ignore-file case flag applies to global and local sources while explicit remains sensitive" {
+    const sources = [_]Source{ .git_global, .explicit, .git_exclude, .gitignore, .ignore, .custom };
+    for (sources) |source| {
+        var ignore = Ignore.init(std.testing.allocator);
+        defer ignore.deinit();
+        ignore.ignore_file_case_insensitive = true;
+        var report = try ignore.addFileWithSourceReport("CustomCase.TXT\n", "/repo", source);
+        defer report.deinit();
+        try std.testing.expectEqual(@as(usize, 0), report.invalid_lines.items.len);
+        try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/CustomCase.TXT", false));
+        const folded: Decision = if (source == .explicit) .none else .ignore;
+        try std.testing.expectEqual(folded, ignore.matched("/repo/customcase.txt", false));
+    }
+}
+
+fn sourceAllocationScenario(allocator: std.mem.Allocator) !void {
+    var ignore = Ignore.init(allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("*.tmp\n", "/repo", .gitignore);
+    const position = ignore.checkpoint();
+    ignore.addFileWithSource("!keep.tmp\n", "/repo/src", .custom) catch |err| {
+        try std.testing.expectEqual(position, ignore.checkpoint());
+        try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/src/keep.tmp", false));
+        return err;
+    };
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/src/keep.tmp", false));
+    ignore.restore(position);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/src/keep.tmp", false));
+    try ignore.addFileWithSource("# empty file is still owned\n", "/", .explicit);
+    ignore.restore(0);
+    try std.testing.expectEqual(Decision.none, ignore.matched("/repo/src/keep.tmp", false));
+}
+
+test "source additions and checkpoints clean up on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sourceAllocationScenario, .{});
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("entry\n", "/repo", .git_global);
+    const position = ignore.checkpoint();
+    try std.testing.expectError(error.InvalidPattern, ignore.addFileWithSource("!entry\n[z-a]\n", "/repo", .custom));
+    try std.testing.expectEqual(position, ignore.checkpoint());
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/entry", false));
+}
+
+fn partialAllocationScenario(allocator: std.mem.Allocator) !void {
+    var ignore = Ignore.init(allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("entry\n", "/repo", .git_global);
+    const position = ignore.checkpoint();
+    var report = ignore.addFileWithSourceReport("!entry\n[z-a]\n\xff\nvalid\n", "/repo", .custom) catch |err| {
+        try std.testing.expectEqual(position, ignore.checkpoint());
+        try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/entry", false));
+        try std.testing.expectEqual(Decision.none, ignore.matched("/repo/valid", false));
+        return err;
+    };
+    defer report.deinit();
+    try std.testing.expectEqual(@as(usize, 2), report.invalid_lines.items.len);
+    try std.testing.expectEqual(@as(usize, 2), report.invalid_lines.items[0].line);
+    try std.testing.expectEqual(error.InvalidPattern, report.invalid_lines.items[0].err);
+    try std.testing.expectEqual(@as(usize, 3), report.invalid_lines.items[1].line);
+    try std.testing.expectEqual(error.InvalidUtf8, report.invalid_lines.items[1].err);
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/entry", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/valid", false));
+    ignore.restore(position);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/entry", false));
+}
+
+test "partial additions retain valid rules and report invalid lines with atomic allocation cleanup" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, partialAllocationScenario, .{});
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    var report = try ignore.addFileWithSourceReport("# comment\n*.tmp\n[z-a]\n!keep.tmp\nbad\\\n", "/repo", .ignore);
+    defer report.deinit();
+    try std.testing.expectEqual(@as(usize, 2), report.invalid_lines.items.len);
+    try std.testing.expectEqual(@as(usize, 3), report.invalid_lines.items[0].line);
+    try std.testing.expectEqual(@as(usize, 5), report.invalid_lines.items[1].line);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/a.tmp", false));
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/keep.tmp", false));
+}
+
+test "partial invalid UTF-8 lines preserve later rules and report physical line numbers" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    var report = try ignore.addFileWithSourceReport("\xef\xbb\xbfbefore\r\n\xff\xfe\r\nafter\r\n*.tmp\n# bad \xff\nlast\n", "/repo", .ignore);
+    defer report.deinit();
+    try std.testing.expectEqual(@as(usize, 2), report.invalid_lines.items.len);
+    try std.testing.expectEqual(@as(usize, 2), report.invalid_lines.items[0].line);
+    try std.testing.expectEqual(@as(usize, 5), report.invalid_lines.items[1].line);
+    for (report.invalid_lines.items) |invalid| try std.testing.expectEqual(error.InvalidUtf8, invalid.err);
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/before", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/after", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/last", false));
+    // Filesystem candidates remain opaque bytes; only rule lines are decoded.
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/\xff.tmp", false));
+}
+
+test "strict invalid UTF-8 additions roll back rules and source metadata" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFileWithSource("entry\n", "/repo", .git_global);
+    const position = ignore.checkpoint();
+    try std.testing.expectError(error.InvalidUtf8, ignore.addFileWithSource("!entry\n\xff\nlater\n", "/repo", .custom));
+    try std.testing.expectEqual(position, ignore.checkpoint());
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/entry", false));
+    try std.testing.expectEqual(Decision.none, ignore.matched("/repo/later", false));
+    try std.testing.expectError(error.InvalidUtf8, ignore.addFile("valid\n\xff\n", "/repo"));
+    try std.testing.expectEqual(position, ignore.checkpoint());
+    try std.testing.expectEqual(Decision.none, ignore.matched("/repo/valid", false));
 }

@@ -36,6 +36,26 @@ fn run(init: std.process.Init) !u8 {
         try writer.flush();
         return 0;
     }
+    var file_types: ?zgrep.Types = null;
+    defer if (file_types) |*matcher| matcher.deinit();
+    if (options.type_list or options.type_changes.items.len > 0) {
+        file_types = try zgrep.Types.init(init.gpa);
+        const matcher = &file_types.?;
+        for (options.type_changes.items) |change| switch (change) {
+            .add => |definition| try matcher.add(definition),
+            .clear => |name| try matcher.clear(name),
+            .select => |name| try matcher.select(name, false),
+            .negate => |name| try matcher.select(name, true),
+        };
+        try matcher.validateSelections();
+        if (options.type_list) {
+            try matcher.writeList(writer);
+            try writer.flush();
+            return 0;
+        }
+        options.walk.types = matcher;
+    }
+    options.walk.environment = init.environ_map;
     for (options.pattern_files.items) |path| {
         const data = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .unlimited);
         if (data.len != 0) {
@@ -74,9 +94,12 @@ fn run(init: std.process.Init) !u8 {
         }
         input_options.mmap = if (map_files) .always else .never;
     }
-    var any_error = files.issues.items.len > 0;
+    var any_error = false;
+    for (files.issues.items) |issue| {
+        if (issue.fatal) any_error = true;
+    }
     if (!options.no_messages) {
-        for (files.issues.items) |issue| try diagnostic(init.io, issue.path, issue.err);
+        for (files.issues.items) |issue| try diagnosticLine(init.io, issue.path, issue.err, issue.line);
     }
     if (options.mode == .files) {
         for (files.paths.items) |path| {
@@ -154,7 +177,10 @@ fn run(init: std.process.Init) !u8 {
 }
 
 fn diagnostic(io: std.Io, path: []const u8, err: anyerror) !void {
+    return diagnosticLine(io, path, err, null);
+}
+fn diagnosticLine(io: std.Io, path: []const u8, err: anyerror, line: ?usize) !void {
     var buffer: [4096]u8 = undefined;
-    const message = std.fmt.bufPrint(&buffer, "zgrep: {s}: {s}\n", .{ path, @errorName(err) }) catch "zgrep: I/O error\n";
+    const message = if (line) |number| std.fmt.bufPrint(&buffer, "zgrep: {s}:{d}: {s}\n", .{ path, number, @errorName(err) }) catch "zgrep: I/O error\n" else std.fmt.bufPrint(&buffer, "zgrep: {s}: {s}\n", .{ path, @errorName(err) }) catch "zgrep: I/O error\n";
     try std.Io.File.stderr().writeStreamingAll(io, message);
 }

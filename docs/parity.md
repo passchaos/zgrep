@@ -14,8 +14,9 @@ and makes the script exit with `2`, even if the search outputs agreed.
 ## Targeted command surface
 
 The table describes behavior exercised by the differential suite. The final
-saved run passes these cases; it does not prove agreement for every combination
-or arbitrary input.
+suite 6 report passes all 611 cases against ripgrep 16.0.0, covering existing
+search/stream/binary cases plus directory filtering and environment isolation.
+This establishes agreement for the recorded cases and reference version.
 
 | Area | Options and behavior |
 | --- | --- |
@@ -30,6 +31,9 @@ or arbitrary input.
 | Deterministic controls | `--color=never`, `--no-heading`, `--threads=1`, `--sort=path`, `--no-mmap`, `--mmap` |
 | Streaming | Explicit `-` and implicit stdin, mixed stdin/file paths, `--no-mmap` file reads and pipes |
 | Binary handling | Default explicit-file/stdin and traversal policies, `--binary`, `-a`, NUL detection before/after 64 KiB, summary modes, context, raw bytes and NUL patterns |
+| Ignore sources | `.rgignore`, `.ignore`, Git ignore/info-exclude/global rules, ancestors, nested repositories, gitfile/commondir worktrees, explicit `--ignore-file` |
+| Filter controls | `--no-ignore-parent`, `--no-ignore-vcs`, `--no-ignore-global`, `--no-ignore-dot`, `--no-ignore-exclude`, `--no-require-git`, `--ignore-file-case-insensitive` |
+| Types and overrides | `-t` / `-T`, `--type-add`, `--type-clear`, complete `--type-list`, `--iglob`, brace alternatives, POSIX classes, Unicode glob ranges |
 
 Search exits with `0` when a match is selected, `1` when no match is selected,
 and `2` on an error. Output details depend on the selected mode: for example,
@@ -96,6 +100,80 @@ binary cases are covered, while arbitrary encoding selection remains untested.
 The suite also does not
 yet cover symlink cycles, inaccessible paths, every output-mode precedence
 combination, or platform-specific filesystem behavior.
+
+## Directory filtering additions
+
+Suite version 6 adds 112 filter cases, for 411 deterministic plus 200 randomized
+cases by default. Every process runs with an isolated `HOME`, `XDG_CONFIG_HOME`,
+`GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`, plus `GIT_CONFIG_NOSYSTEM=1` and
+`GIT_CONFIG_COUNT=0`. Inherited Git config key/value overrides and
+`RIPGREP_CONFIG_PATH` are removed. Empty baseline config files and directories
+prevent fallback to the user's global ignore files. Individual cases can supply
+a fixture-relative working directory and explicit environment overrides; both
+are recorded in JSON.
+
+The new corpus checks source priority, parent discovery, the default Git
+requirement outside repositories, nested Git barriers, worktree gitfiles and
+relative/absolute commondir paths, HOME/XDG/global/system exclude selection,
+quoted tilde paths, custom ignore ordering, case-insensitive automatic and global ignore files,
+explicit-file bypass, type selections and glob overrides. `--no-ignore` disables
+automatic `.rgignore`, `.ignore` and Git sources while retaining explicit
+`--ignore-file`. `--no-ignore-dot` disables both `.rgignore` and `.ignore`, with
+Git and explicit sources retained. The reference Git-source control is
+`--no-ignore-vcs`.
+The reference applies case-insensitive matching to automatic and global rules,
+but keeps explicit `--ignore-file` rules case-sensitive. HOME and
+`GIT_CONFIG_GLOBAL` regression cases verify the positive global behavior.
+
+Rule sources are checked in this order: `.rgignore`, `.ignore`, `.gitignore`,
+Git info/exclude, global excludes, then explicit `--ignore-file` rules. Within
+one source, a deeper scope and then a later rule wins. A nested Git root cuts off
+older Git-local rules while parent `.ignore` and `.rgignore` rules still apply.
+
+Reference checks also preserve less obvious behavior: a missing custom ignore
+file produces a diagnostic but matching searches still exit successfully;
+Git include chains and repository-local `core.excludesFile` are not expanded by
+the reference's lightweight global-config parser. Relative gitdir values in
+worktree files are interpreted from the process working directory, so the corpus
+also uses absolute gitdir values to exercise effective linked-worktree excludes.
+
+Type tests compare the complete `--type-list` output, not a subset. The formal
+reference is ripgrep 16.0.0 revision `3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f`,
+whose table has 231 names and aliases and 647 glob entries; see
+[types.md](types.md) for its imported source and lifecycle. Tests include `all`
+snapshots, delayed selection validation, include copies, unknown/cleared types,
+selected versus unselected malformed globs, and empty-alternative
+handling for type globs and CLI overrides. Ignore-file cases also include BOM,
+CRLF, an invalid UTF-8 line, later valid rules and `--no-messages`; the reference
+silently skips that invalid line while retaining the valid rules. Earlier reports used ripgrep 15.0.0
+and remain historical evidence for their listed cases.
+
+For the current filter phase, use the explicit reference executable:
+
+```sh
+python3 tools/differential.py --zgrep zig-out/bin/zgrep \
+  --rg /home/passchaos/Work/ripgrep/target/release/rg \
+  --random-cases 200 --case filters- --output filters-differential.json
+```
+
+Omit `--case filters-` to run the complete 611-case suite. A reference-versus-
+reference run checks the harness; it does not establish that zgrep already
+implements these additions.
+The initial zgrep run is preserved in
+[filters-differential-initial.json](evidence/filters-differential-initial.json):
+599 of the previous 609 cases passed, with nine output-order differences and
+one explicit-ignore case-sensitivity difference. Two positive global regression
+cases were added afterward. The
+[final filter report](evidence/filters-differential.json) passes all 611 cases:
+411 deterministic, including 112 filter cases, plus 200 randomized. Output
+ordering preserves explicit root argument order and directory component order;
+case-insensitive global rules and case-sensitive explicit ignore files agree.
+The reference is ripgrep 16.0.0 revision `3e85c6c148`, and both executable hashes
+were unchanged at the start and end. The tested zgrep SHA-256 is
+`9805e31684fd6e6f455c3560f3232610eae9b22d05eb9507d1f00dd4c4303f0b`;
+the reference SHA-256 is
+`b34d842ed953e640337d17e5ab29530713d76cdc446172f311617e47beea720d`.
+The complete 611-case suite passed an rg 16-versus-rg 16 harness self-check.
 
 ## Differential validation
 
