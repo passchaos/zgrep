@@ -68,7 +68,7 @@ pub const Literal = struct {
                 if (all_empty) offset = self.findFirst(candidate_bytes, offset) orelse return null;
                 continue;
             }
-            var a: Vec = input[offset..][0..32].*;
+            var a: Vec = @as(*align(1) const Vec, @ptrCast(input[offset..].ptr)).*;
             if (self.ascii_insensitive) a = lower(a);
             const first_candidates = a == first;
             if (!@reduce(.Or, first_candidates)) {
@@ -92,7 +92,7 @@ pub const Literal = struct {
                 continue;
             }
             empty_windows = 0;
-            var b: Vec = input[offset + self.needle.len - 1 ..][0..32].*;
+            var b: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + self.needle.len - 1 ..].ptr)).*;
             if (self.ascii_insensitive) b = lower(b);
             // Dense windows retain the original two-byte candidate filter.
             var candidates: u32 = @bitCast(first_candidates & (b == last));
@@ -173,11 +173,11 @@ pub const Literal = struct {
 
     const PairWindow = struct { bits: u32, has_first: bool };
     inline fn pairWindow(self: *const Literal, input: []const u8, offset: usize, first: @Vector(32, u8), last: @Vector(32, u8)) PairWindow {
-        var a: @Vector(32, u8) = input[offset..][0..32].*;
+        var a: @Vector(32, u8) = @as(*align(1) const @Vector(32, u8), @ptrCast(input[offset..].ptr)).*;
         if (self.ascii_insensitive) a = lower(a);
         const candidates = a == first;
         if (!@reduce(.Or, candidates)) return .{ .bits = 0, .has_first = false };
-        var b: @Vector(32, u8) = input[offset + self.needle.len - 1 ..][0..32].*;
+        var b: @Vector(32, u8) = @as(*align(1) const @Vector(32, u8), @ptrCast(input[offset + self.needle.len - 1 ..].ptr)).*;
         if (self.ascii_insensitive) b = lower(b);
         return .{ .bits = @bitCast(candidates & (b == last)), .has_first = true };
     }
@@ -598,7 +598,7 @@ pub const LiteralSet = struct {
         var cursor = from;
         if (!self.too_many and self.count != 0) {
             while (input.len - cursor >= 32) : (cursor += 32) {
-                var chunk: @Vector(32, u8) = input[cursor..][0..32].*;
+                var chunk: @Vector(32, u8) = @as(*align(1) const @Vector(32, u8), @ptrCast(input[cursor..].ptr)).*;
                 if (self.ascii_insensitive) chunk = Literal.lower(chunk);
                 var matching = chunk == self.splats[0];
                 for (self.splats[1..self.count]) |splat| matching = matching | (chunk == splat);
@@ -621,8 +621,8 @@ pub const LiteralSet = struct {
         if (comptime regexz.nibble_filter.wide_supported) {
             const Vec = @Vector(32, u8);
             while (input.len - offset >= 33) : (offset += 32) {
-                const first: Vec = input[offset..][0..32].*;
-                const second: Vec = input[offset + 1 ..][0..32].*;
+                const first: Vec = @as(*align(1) const Vec, @ptrCast(input[offset..].ptr)).*;
+                const second: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 1 ..].ptr)).*;
                 var any: @Vector(32, bool) = @splat(false);
                 for (self.nibble) |*filter| any = any | filter.candidates32(first, second);
                 const bits: u32 = @bitCast(any);
@@ -631,8 +631,8 @@ pub const LiteralSet = struct {
         } else {
             const Vec = @Vector(16, u8);
             while (input.len - offset >= 17) : (offset += 16) {
-                const first: Vec = input[offset..][0..16].*;
-                const second: Vec = input[offset + 1 ..][0..16].*;
+                const first: Vec = @as(*align(1) const Vec, @ptrCast(input[offset..].ptr)).*;
+                const second: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 1 ..].ptr)).*;
                 var any: @Vector(16, bool) = @splat(false);
                 for (self.nibble) |*filter| any = any | filter.candidates(first, second);
                 const bits: u16 = @bitCast(any);
@@ -653,8 +653,8 @@ pub const LiteralSet = struct {
     /// Exact first-two-byte mask over 16-lane windows, followed by the trie.
     inline fn pairWindowBits(self: *LiteralSet, input: []const u8, offset: usize) u32 {
         const Vec = @Vector(32, u8);
-        var first: Vec = input[offset..][0..32].*;
-        var second: Vec = input[offset + 1 ..][0..32].*;
+        var first: Vec = @as(*align(1) const Vec, @ptrCast(input[offset..].ptr)).*;
+        var second: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 1 ..].ptr)).*;
         if (self.ascii_insensitive) {
             first = Literal.lower(first);
             second = Literal.lower(second);
@@ -667,7 +667,7 @@ pub const LiteralSet = struct {
         while (index < self.pair_second_count) : (index += 1) second_mask = second_mask | (second == self.pair_second_splats[index]);
         var mask = first_mask & second_mask;
         if (self.third_ok and @reduce(.Or, mask)) {
-            var third: Vec = input[offset + 2 ..][0..32].*;
+            var third: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 2 ..].ptr)).*;
             if (self.ascii_insensitive) third = Literal.lower(third);
             var third_mask = third == self.pair_third_splats[0];
             index = 1;
@@ -726,15 +726,15 @@ pub const LiteralSet = struct {
 
     inline fn wideBits(filter: *const MultiFilter, input: []const u8, offset: usize) u32 {
         const Vec = @Vector(32, u8);
-        const first: Vec = input[offset..][0..32].*;
+        const first: Vec = @as(*align(1) const Vec, @ptrCast(input[offset..].ptr)).*;
         var possible = first == @as(Vec, @splat(filter.first_splats[0][0]));
         if (filter.pair_count == 2) possible = possible | (first == @as(Vec, @splat(filter.first_splats[1][0])));
         if (!@reduce(.Or, possible)) return 0;
-        const second: Vec = input[offset + 1 ..][0..32].*;
+        const second: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 1 ..].ptr)).*;
         var matching = (first == @as(Vec, @splat(filter.first_splats[0][0]))) & (second == @as(Vec, @splat(filter.second_splats[0][0])));
         if (filter.pair_count == 2) matching = matching | ((first == @as(Vec, @splat(filter.first_splats[1][0]))) & (second == @as(Vec, @splat(filter.second_splats[1][0]))));
         if (filter.use_third and @reduce(.Or, matching)) {
-            const third: Vec = input[offset + 2 ..][0..32].*;
+            const third: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 2 ..].ptr)).*;
             var allowed: @Vector(32, bool) = @splat(false);
             for (filter.third_splats[0..filter.third_count]) |splat| allowed = allowed | (third == @as(Vec, @splat(splat[0])));
             matching = matching & allowed;

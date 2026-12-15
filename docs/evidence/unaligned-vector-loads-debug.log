@@ -1,0 +1,10 @@
+Build Summary: 7/7 steps succeeded; 397/397 tests passed
+test success
++- run test 369 pass (369 total) 5s MaxRSS:128M
+   +- compile test Debug native cached 11ms MaxRSS:40M
+      +- options cached
+test-cli success
++- run test 28 pass (28 total) 34ms MaxRSS:13M
+   +- compile test Debug native cached 10ms MaxRSS:40M
+      +- options (reused)
+
