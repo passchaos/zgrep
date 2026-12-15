@@ -31,6 +31,20 @@
 
 大文件受内存带宽约束，两者收敛到 0.96–1.06×；单字面量与 100 字面量无匹配各落后约 4%，作为负项保留。
 
+## 冷缓存
+
+POSIX_FADV_DONTNEED 逐次驱逐、mincore 验证无驻留页，32 MiB、5 样本、CPU4：
+
+| 场景 | rg/zgrep | 负项 |
+| --- | ---: | --- |
+| ascii-rare | 1.049× | 否 |
+| ascii-dense | 1.090× | 否 |
+| ascii-absent | 0.964× | 是 |
+| regex-dense | 1.228× | 否 |
+| many-small-files | 1.035× | 否 |
+
+IO 主导下四项领先，`ascii-absent` 落后 3.6%，作为负项保留。原始数据见 [cold](real-corpus-and-large-file-cold.json.gz)。
+
 ## 原始日志
 
 - [real-corpus-and-large-file.log](real-corpus-and-large-file.log)：真实目录原始输出，SHA-256 `b914150b26777b3ab0d3d899776e4a3f07fffee4a6b215cb70bf8e4bdf805e0d`。
