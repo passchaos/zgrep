@@ -1,0 +1,10 @@
+Build Summary: 7/7 steps succeeded; 396/396 tests passed
+test success
++- run test 368 pass (368 total) 3s MaxRSS:120M
+   +- compile test ReleaseFast native success 43s MaxRSS:1G
+      +- options cached
+test-cli success
++- run test 28 pass (28 total) 15ms MaxRSS:7M
+   +- compile test ReleaseFast native success 29s MaxRSS:1G
+      +- options (reused)
+

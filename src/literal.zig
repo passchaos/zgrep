@@ -572,7 +572,7 @@ pub const LiteralSet = struct {
         index = 1;
         while (index < self.pair_second_count) : (index += 1) second_mask = second_mask | (second == self.pair_second_splats[index]);
         var mask = first_mask & second_mask;
-        if (self.third_ok) {
+        if (self.third_ok and @reduce(.Or, mask)) {
             var third: Vec = input[offset + 2 ..][0..32].*;
             if (self.ascii_insensitive) third = Literal.lower(third);
             var third_mask = third == self.pair_third_splats[0];
