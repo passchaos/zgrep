@@ -9,6 +9,7 @@ const Line = struct {
     number: u64 = 0,
     offset: u64 = 0,
     span: ?Span = null,
+    matching: ?types.MatchContext = null,
     storage: std.ArrayList(u8) = .empty,
 };
 
@@ -27,6 +28,11 @@ pub const State = struct {
     stats: types.Stats = .{},
     last_match_end: u64 = 0,
     done: bool = false,
+    scan_buffer: []const u8 = "",
+    scan_base: u64 = 0,
+    scan_ready: bool = false,
+    scan_done: bool = false,
+    scan_pending: ?Span = null,
 
     pub fn init(allocator: std.mem.Allocator, options: types.Options, sink: ?types.Sink, copy_history: bool) !State {
         const history = try allocator.alloc(Line, options.before_context);
@@ -57,24 +63,61 @@ pub const State = struct {
 
     /// Process a complete line or the final unterminated line. Borrowed bytes
     /// remain valid through callbacks; reader histories are copied into slots.
-    pub fn push(self: *State, matcher: *Matcher, bytes: []const u8, terminated: bool) !void {
+    pub fn push(self: *State, matcher: *Matcher, bytes: []const u8, terminated: bool) anyerror!void {
         if (self.done) return;
         if (self.canceled()) {
             _ = self.stop();
             return;
         }
-        var content_end = bytes.len - @as(usize, @intFromBool(terminated));
-        if (self.options.crlf and content_end > 0 and bytes[content_end - 1] == '\r') content_end -= 1;
-        const content = bytes[0..content_end];
-        const found = try matcher.find(content, 0);
-        const line: Line = .{ .bytes = bytes, .number = self.number, .offset = self.offset, .span = found };
+        if (self.offset == 0) return self.pushInBuffer(matcher, bytes, 0, bytes.len, terminated);
+        // Partial streaming lines have no preceding fill available. A prior
+        // terminator preserves BOF and word context without retaining the file.
+        var prefixed: std.ArrayList(u8) = .empty;
+        defer prefixed.deinit(self.allocator);
+        try prefixed.append(self.allocator, self.options.terminator);
+        try prefixed.appendSlice(self.allocator, bytes);
+        const copied = self.copy_history;
+        self.copy_history = true;
+        defer self.copy_history = copied;
+        try self.pushInBuffer(matcher, prefixed.items, 1, prefixed.items.len, terminated);
+    }
+
+    pub fn pushInBuffer(self: *State, matcher: *Matcher, buffer: []const u8, start: usize, end: usize, terminated: bool) !void {
+        if (self.done) return;
+        if (self.canceled()) {
+            _ = self.stop();
+            return;
+        }
+        if (start == 0 and self.offset != 0) return self.push(matcher, buffer[0..end], terminated);
+        const bytes = buffer[start..end];
+        const raw_end = end - @as(usize, @intFromBool(terminated));
+        var content_end = raw_end;
+        if (terminated and self.options.crlf and content_end > start and buffer[content_end - 1] == '\r') content_end -= 1;
+        const content = buffer[0..content_end];
+        // Selection retains CR; printers remove CRLF before enumerating spans.
+        // In particular an empty word match may exist between CR and LF even
+        // when no submatch survives the printer's capped haystack.
+        const mode = if (matcher.options.multiline and !self.options.multiline and matcher.canMatchTerminator(self.options.terminator))
+            .slow
+        else
+            matcher.lineMatchMode(self.options.terminator, self.options.crlf);
+        const found = if (mode == .confirmed)
+            try self.findConfirmed(matcher, buffer, start, end, terminated)
+        else blk: {
+            // Slow/candidate confirmation strips only the complete configured
+            // terminator. In CRLF mode an isolated LF stays in the haystack.
+            const selection_end = if (!terminated) end else if (!self.options.crlf) raw_end else if (raw_end > start and buffer[raw_end - 1] == '\r') content_end else end;
+            break :blk try matcher.find(buffer[start..selection_end], 0);
+        };
+        const line: Line = .{ .bytes = bytes, .number = self.number, .offset = self.offset, .span = found, .matching = .{ .buffer = buffer, .start = start } };
         self.stats.bytes_searched = self.offset + bytes.len;
         const limit_reached = if (self.options.max_count) |limit| self.stats.match_groups >= limit else false;
         const is_match = (found != null) != self.options.invert;
         if (!limit_reached and is_match) {
             self.stats.matched_lines += 1;
             self.stats.match_groups += 1;
-            self.stats.matches += if (self.options.invert) 1 else try occurrences(matcher, content, found.?, terminated, self.options.count_matches, self.options.cancellation);
+            const first: ?Span = if (found != null and matcher.canReuseLineMatch()) .{ .start = start + found.?.start, .end = start + found.?.end } else null;
+            self.stats.matches += if (self.options.invert) 1 else try occurrences(matcher, content, start, first, terminated, self.options.count_matches, self.options.cancellation);
             if (self.history_count != 0) {
                 const oldest = if (self.history_count == self.history.len) self.history_next else 0;
                 for (0..self.history_count) |i| {
@@ -94,13 +137,15 @@ pub const State = struct {
             var stored = bytes;
             if (self.copy_history) {
                 slot.storage.clearRetainingCapacity();
+                if (line.offset != 0) try slot.storage.append(self.allocator, self.options.terminator);
                 try slot.storage.appendSlice(self.allocator, bytes);
-                stored = slot.storage.items;
+                stored = slot.storage.items[@intFromBool(line.offset != 0)..];
             }
             slot.bytes = stored;
             slot.number = line.number;
             slot.offset = line.offset;
             slot.span = found;
+            slot.matching = if (self.copy_history) .{ .buffer = slot.storage.items, .start = @intFromBool(line.offset != 0) } else line.matching;
             self.history_next = (self.history_next + 1) % self.history.len;
             self.history_count = @min(self.history_count + 1, self.history.len);
         }
@@ -109,6 +154,34 @@ pub const State = struct {
         if (self.options.max_count) |limit| {
             if (self.stats.match_groups >= limit and self.after == 0) self.done = true;
         }
+    }
+
+    /// Confirmed candidates search the untrimmed suffix. Cache a future line's
+    /// span so visiting intervening lines for context never rescans the suffix.
+    fn findConfirmed(self: *State, matcher: *Matcher, buffer: []const u8, start: usize, end: usize, terminated: bool) !?Span {
+        const base = self.offset -| @as(u64, @intCast(start));
+        if (!self.scan_ready or self.scan_buffer.ptr != buffer.ptr or self.scan_buffer.len != buffer.len or self.scan_base != base) {
+            self.scan_buffer = buffer;
+            self.scan_base = base;
+            self.scan_ready = true;
+            self.scan_done = false;
+            self.scan_pending = null;
+        }
+        if (self.scan_pending) |previous| {
+            if (previous.start < start) self.scan_pending = null;
+        }
+        if (self.scan_pending == null and !self.scan_done) {
+            const relative = try matcher.find(buffer[start..], 0);
+            if (relative) |span| {
+                self.scan_pending = .{ .start = start + span.start, .end = start + span.end };
+            } else self.scan_done = true;
+        }
+        const span = self.scan_pending orelse return null;
+        if (span.start < end or (!terminated and span.start == end and span.start == span.end)) {
+            if (span.end > end) return null;
+            return .{ .start = span.start - start, .end = span.end - start };
+        }
+        return null;
     }
 
     /// Binary events occur before any line in the fill containing the byte.
@@ -130,7 +203,7 @@ pub const State = struct {
             if (self.last_emitted != 0 and line.number > self.last_emitted + 1) {
                 if (!try sink.emit(sink.context, .{ .kind = .context_break })) return self.stop();
             }
-            if (!try sink.emit(sink.context, .{ .kind = kind, .bytes = line.bytes, .line_number = line.number, .byte_offset = line.offset, .span = span })) return self.stop();
+            if (!try sink.emit(sink.context, .{ .kind = kind, .bytes = line.bytes, .line_number = line.number, .byte_offset = line.offset, .span = span, .matching = line.matching })) return self.stop();
         }
         self.last_emitted = line.number;
         return true;
@@ -147,8 +220,11 @@ pub const State = struct {
     }
 };
 
-fn occurrences(matcher: *Matcher, input: []const u8, first: Span, terminated: bool, count_all: bool, cancellation: ?*const types.CancellationToken) !u64 {
+fn occurrences(matcher: *Matcher, input: []const u8, start: usize, cached_first: ?Span, terminated: bool, count_all: bool, cancellation: ?*const types.CancellationToken) !u64 {
     if (!count_all) return 1;
+    // Summary counting gives every selected line at least one occurrence,
+    // even when prefix-aware rediscovery finds no printable submatch.
+    const first = cached_first orelse (try matcher.find(input, start) orelse return 1);
     var count: u64 = 1;
     var previous = first;
     var from = if (first.end > first.start) first.end else first.end + 1;
@@ -157,6 +233,7 @@ fn occurrences(matcher: *Matcher, input: []const u8, first: Span, terminated: bo
             if (token.isCanceled()) break;
         }
         const span = try matcher.find(input, from) orelse break;
+        if (!terminated and span.start == input.len and span.start == span.end) break;
         if (!(span.start == span.end and previous.end == span.start and previous.start != previous.end)) count += 1;
         previous = span;
         from = if (span.end > span.start) span.end else span.end + 1;

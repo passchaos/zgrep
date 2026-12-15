@@ -37,14 +37,15 @@ matcher 接受带句点或方括号的捕获名称，公开查询保留原名；
 引用语法，所以 `${name.part}` 保留字面内容。局部 `(?-u:...)` 与 `--no-unicode`
 支持字节 atom、字符类、ASCII 折叠、边界及嵌套 Unicode 恢复。
 生成的byte atom已通过来源标记与天然Unicode范围区分，显式PUA literal与类不再发生marker冲突。
-当前字节模式与用户 lookaround、conditional、atomic 等特殊组混合，以及 byte
-Unicode properties、部分 PCRE 扩展和不支持的内部指令形状会返回
-`UnsupportedRegexFeature`。这些组合仍属于完整正则对齐的后续工作。
+原始非 fixed-string 模式按 Rust 语法校验；lookaround、backreference、conditional、
+atomic 等 PCRE 源语法返回 `InvalidRegex`。内部适配器继续复用 regexz 的指令和
+Unicode 数据，支持局部字节模式与外层 Unicode 词边界组合。
 
 `Replacer.renderLine` 使用去掉终止符的单行上下文，再保留原始终止符。
+`renderEvent` 使用搜索事件携带的前文重新查找，保留捕获的 buffer 绝对坐标。
 `renderRange` 在完整输入中搜索，要求消费匹配完全落在指定范围内。
 返回 `View.bytes`、替换后相对 `spans` 与原始绝对 `original_spans`，
-这些视图有效至下一次 render 或 `deinit`。
+`source_offset` 标明源范围起点；这些视图有效至下一次 render 或 `deinit`。
 
 ## 搜索 sink
 
@@ -65,6 +66,10 @@ try printer.finishBinary(stats.binary_offset);
 ```
 
 替换输出设置 `Standard.replacer`，统计设置 `Standard.options.statistics`。
+普通行事件的 `matching: ?zgrep.MatchContext` 保存借用的源 buffer 和行起点。
+`Iterator.initEvent` 从原起点查找，并保留行前 prefix，所以 `\A` 不会在每行重置。
+Searcher 仍独立选择每行；一行被选中后，printer 可能得到零个有效 submatch，
+此时标准输出使用原行，JSON 输出空 `submatches`。事件、buffer 和捕获都只在回调内有效。
 跨行搜索时，设置一致的 `options.search`，并在搜索期间保留完整解码输入于
 `Standard.input`。printer 的匹配统计包含限额后的匹配上下文，
 `bytes_searched` 来自 searcher 的 finish 统计。

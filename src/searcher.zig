@@ -9,6 +9,7 @@ pub const Options = types.Options;
 pub const ReaderOptions = types.ReaderOptions;
 pub const Event = types.Event;
 pub const GroupRange = types.GroupRange;
+pub const MatchContext = types.MatchContext;
 pub const CancellationToken = types.CancellationToken;
 pub const Sink = types.Sink;
 pub const Stats = types.Stats;
@@ -17,6 +18,7 @@ pub const Workspace = @import("search/workspace.zig").Workspace;
 test {
     _ = @import("search/stream_tests.zig");
     _ = @import("search/cancel_tests.zig");
+    _ = @import("search/context_tests.zig");
 }
 
 test "candidate cursor counts line matches without consuming a future line" {
@@ -186,7 +188,7 @@ pub const Searcher = struct {
             var offset: usize = 0;
             while (offset < input.len and !state.done) {
                 const line = self.lineAt(input, offset, state.number);
-                try state.push(matcher, input[line.start..line.end], line.end > line.content_end and input[line.end - 1] == self.options.terminator);
+                try state.pushInBuffer(matcher, input, line.start, line.end, line.end > line.content_end and input[line.end - 1] == self.options.terminator);
                 offset = line.end;
             }
             return state.finish();
@@ -293,7 +295,7 @@ pub const Searcher = struct {
         const term = std.mem.indexOfScalarPos(u8, input, start, self.options.terminator);
         const end = if (term) |i| i + 1 else input.len;
         var content_end = term orelse input.len;
-        if (self.options.crlf and content_end > start and input[content_end - 1] == '\r') content_end -= 1;
+        if (term != null and self.options.crlf and content_end > start and input[content_end - 1] == '\r') content_end -= 1;
         return .{ .start = start, .end = end, .content_end = content_end, .number = number };
     }
 
@@ -435,15 +437,15 @@ const MultiCursor = struct {
             self.pending = null;
             return span;
         }
-        while (self.from <= self.input.len) {
+        while (self.from < self.input.len) {
             if (self.cancellation) |token| {
                 if (token.isCanceled()) return null;
             }
             if (self.max_count) |limit| {
                 if (self.raw_matches >= limit) return null;
             }
-            if (self.previous != null and self.from == self.input.len and self.input.len > 0 and self.input[self.input.len - 1] != self.terminator) return null;
-            const span = try self.matcher.find(self.input, self.from) orelse return null;
+            const relative = try self.matcher.find(self.input[self.from..], 0) orelse return null;
+            const span = Span{ .start = self.from + relative.start, .end = self.from + relative.end };
             self.raw_matches += 1;
             self.from = nextOffset(self.input, span);
             const suppress = if (self.previous) |p| span.start == span.end and p.end == span.start and p.start != p.end else false;

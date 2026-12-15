@@ -7,6 +7,13 @@ const LiteralSet = @import("literal.zig").LiteralSet;
 const capture_mod = @import("regex/captures.zig");
 const names_mod = @import("regex/names.zig");
 const unicode_flags = @import("regex/unicode_flags.zig");
+const rust_syntax = @import("regex/rust_syntax.zig");
+const metadata = @import("regex/metadata.zig");
+test {
+    _ = @import("regex/word_byte_tests.zig");
+    _ = rust_syntax;
+    _ = @import("regex/flag_tests.zig");
+}
 
 pub const Options = struct {
     fixed_strings: bool = false,
@@ -40,12 +47,20 @@ const Regular = struct {
     allows_byte_matches: bool = false,
     byte_mask: ?[4]u64 = null,
     metadata_instruction_limit: usize = std.math.maxInt(usize),
+    /// Instructions reached by the main program, excluding lookaround
+    /// children. Owned separately from regexz's compiled arena.
+    metadata_main: ?[]bool = null,
+    source_anchor: bool = false,
+    source_crlf_anchor: bool = false,
+    source_absolute_anchor: bool = false,
+    has_required_literal: bool = false,
     /// A literal compiled for Unicode folding still has no line assertions.
     source_literal: ?[]u8 = null,
 
     fn deinit(self: *Regular, allocator: std.mem.Allocator) void {
         self.captures.deinit(allocator);
         self.regex.deinit();
+        if (self.metadata_main) |main| allocator.free(main);
         if (self.source_literal) |bytes| allocator.free(bytes);
     }
 };
@@ -73,6 +88,7 @@ pub const Matcher = struct {
     literal_set: ?*LiteralSet = null,
     scan_regular: ?*Regular = null,
     scan_literal_set: ?*LiteralSet = null,
+    line_match_reusable: bool = true,
 
     /// Patterns are copied or compiled; their input storage may be released.
     /// No patterns means no matches. An empty pattern matches an empty span.
@@ -81,7 +97,7 @@ pub const Matcher = struct {
         if (options.banned_byte) |byte| {
             if (byte >= 128) return error.InvalidBannedByte;
         }
-        var self: Matcher = .{ .allocator = allocator, .options = options, .entries = try allocator.alloc(Entry, patterns.len) };
+        var self: Matcher = .{ .allocator = allocator, .options = options, .entries = try allocator.alloc(Entry, patterns.len), .line_match_reusable = !options.word and !options.whole_line };
         var initialized: usize = 0;
         var names: std.ArrayList(capture_mod.Name) = .empty;
         errdefer names.deinit(allocator);
@@ -113,12 +129,13 @@ pub const Matcher = struct {
             }
         }
         for (patterns, 0..) |pattern, index| {
+            const inspected: rust_syntax.Inspection = if (options.fixed_strings) .{} else try rust_syntax.inspectWithCRLF(allocator, pattern, options.crlf);
             if (options.fixed_strings or plainLiteral(pattern)) {
                 for (pattern) |byte| {
                     if (options.banned_byte) |banned| {
                         if (byte == banned) return error.BannedByteInPattern;
                     }
-                    if (!options.multiline and lineBan(options).matches(byte)) return error.LineTerminatorInPattern;
+                    if (!options.multiline and metadata.lineBan(options).matches(byte)) return error.LineTerminatorInPattern;
                 }
             }
             // Unicode folding can match an ASCII letter with a non-ASCII
@@ -126,12 +143,16 @@ pub const Matcher = struct {
             if ((options.fixed_strings or plainLiteral(pattern)) and (!insensitive or !options.unicode)) {
                 self.entries[index] = .{ .literal = try Literal.init(allocator, pattern, insensitive) };
             } else {
-                self.entries[index] = .{ .regular = try self.compileRegular(pattern, insensitive) };
+                self.entries[index] = .{ .regular = try self.compileRegular(pattern, insensitive, inspected) };
             }
             initialized += 1;
             switch (self.entries[index]) {
                 .literal => {},
                 .regular => |*regular| {
+                    for (regular.regex.program.instructions) |instruction| switch (instruction) {
+                        .assertion, .lookahead, .lookaround, .conditional_assert => self.line_match_reusable = false,
+                        else => {},
+                    };
                     regular.group_offset = self.explicit_capture_count;
                     self.explicit_capture_count = std.math.add(usize, self.explicit_capture_count, regular.regex.program.capture_count) catch return error.RegexLimitExceeded;
                     for (regular.regex.program.group_names) |name| {
@@ -280,55 +301,81 @@ pub const Matcher = struct {
         return true;
     }
 
+    /// Whether a line's first match can be shifted into a prefixed buffer.
+    /// Assertions may observe the added prefix, including inside a child
+    /// program, so initialization conservatively disables reuse for them.
+    pub fn canReuseLineMatch(self: *const Matcher) bool {
+        return self.line_match_reusable;
+    }
+
+    pub const LineMatchMode = enum { slow, candidate, confirmed };
+
+    /// Choose how a searcher confirms a line without inspecting its input.
+    /// Absolute LF anchors keep line-local behavior; Unicode whole words
+    /// with mandatory literals can use candidate discovery before confirming.
+    pub fn lineMatchMode(self: *const Matcher, terminator: u8, crlf: bool) LineMatchMode {
+        if (self.options.terminator != terminator or self.options.crlf != crlf) return .slow;
+        var required_literals = self.entries.len != 0;
+        for (self.entries) |entry| switch (entry) {
+            .literal => |literal| required_literals = required_literals and literal.needle.len >= 2,
+            .regular => |regular| {
+                if (terminator == '\n' and regular.source_absolute_anchor) return .slow;
+                required_literals = required_literals and regular.has_required_literal;
+            },
+        };
+        if (self.options.word and !self.options.whole_line and self.options.unicode and required_literals) return .candidate;
+        return .confirmed;
+    }
+
     fn safeLiteral(self: *const Matcher, literal: []const u8, terminator: u8) bool {
         return literal.len != 0 and std.mem.indexOfScalar(u8, literal, terminator) == null and
             !(self.options.crlf and terminator == '\n' and std.mem.indexOfScalar(u8, literal, '\r') != null);
     }
 
-    /// Conservative consumption metadata for dispatching multiline search.
-    /// Literal/ordinary consuming programs can prove a terminator impossible;
-    /// assertion-only and dynamic consumers retain multiline handling.
+    /// Conservative metadata for dispatching multiline search. Source text
+    /// and line anchors require LF context even beside ordinary consumers;
+    /// generated word guards do not imply that requirement.
     pub fn canMatchTerminator(self: *const Matcher, terminator: u8) bool {
+        // Whole-line configuration adds HIR line anchors even when the
+        // pattern collection is empty. Keep their context like source anchors.
+        if (self.options.whole_line and (terminator == '\n' or (self.options.crlf and terminator == '\r'))) return true;
         for (self.entries) |entry| switch (entry) {
             .literal => |literal| {
                 if (std.mem.indexOfScalar(u8, literal.needle, terminator) != null) return true;
             },
             .regular => |regular| {
+                // Match Rust's non-matching-byte strategy metadata, while
+                // keeping generated word guards distinct from source anchors.
+                if ((terminator == '\n' and regular.source_anchor) or (terminator == '\r' and regular.source_crlf_anchor)) return true;
                 if (regular.source_literal) |literal| {
                     if (literal.len == 0) continue;
                 }
-                var consuming = false;
-                var assertion = false;
                 if (regular.byte_mask) |mask| {
                     if (mask[terminator >> 6] & (@as(u64, 1) << @intCast(terminator & 63)) != 0) return true;
                 }
                 const instructions = regular.regex.program.instructions;
-                for (instructions[0..@min(instructions.len, regular.metadata_instruction_limit)]) |instruction| switch (instruction) {
-                    .literal_byte => |literal| {
-                        consuming = true;
-                        if (literal.value == terminator) return true;
-                    },
-                    .literal_rune => |literal| {
-                        consuming = true;
-                        if (literal.value == terminator) return true;
-                    },
-                    .consume => |consume| {
-                        consuming = true;
-                        if (consume.set.matches(terminator)) return true;
-                    },
-                    .star => |star| {
-                        consuming = true;
-                        if (star.set.matches(terminator)) return true;
-                    },
-                    .byte => {
-                        if (regular.byte_mask == null) return true;
-                        consuming = true;
-                    },
-                    .backref, .grapheme, .string_property, .call, .scan_substring => return true,
-                    .assertion, .lookahead, .lookaround, .conditional_assert => assertion = true,
-                    else => {},
-                };
-                if (!consuming and assertion) return true;
+                for (instructions[0..@min(instructions.len, regular.metadata_instruction_limit)], 0..) |instruction, index| {
+                    if (regular.metadata_main) |main| if (!main[index]) continue;
+                    switch (instruction) {
+                        .literal_byte => |literal| {
+                            if (literal.value == terminator) return true;
+                        },
+                        .literal_rune => |literal| {
+                            if (literal.value == terminator) return true;
+                        },
+                        .consume => |consume| {
+                            if (consume.set.matches(terminator)) return true;
+                        },
+                        .star => |star| {
+                            if (star.set.matches(terminator)) return true;
+                        },
+                        .byte => {
+                            if (regular.byte_mask == null) return true;
+                        },
+                        .backref, .grapheme, .string_property, .call, .scan_substring => return true,
+                        else => {},
+                    }
+                }
             },
         };
         return false;
@@ -364,13 +411,15 @@ pub const Matcher = struct {
 
     fn accepts(self: *const Matcher, input: []const u8, span: Span, byte_mode: bool) bool {
         const boundaries = span.start == span.end or byte_mode or !self.options.unicode or (isBoundary(input, span.start) and isBoundary(input, span.end));
-        // Unicode word assertions require decodable adjacent scalars. An
-        // invalid byte or a continuation position is not a non-word scalar.
-        if (self.options.word and self.options.unicode) {
+        const word = self.options.word and !self.options.whole_line;
+        // Rust's reverse decoder inspects at most four preceding bytes. It
+        // can decode a scalar before trailing continuation bytes; keep this
+        // consistent with the VM wrapper instead of requiring an exact end.
+        if (word and self.options.unicode) {
             if (span.start != 0 and runeBefore(input, span.start) == null) return false;
             if (span.end != input.len and runeAt(input, span.end) == null) return false;
         }
-        const word_ok = !self.options.word or (!wordBefore(input, span.start, self.options.unicode) and !wordAt(input, span.end, self.options.unicode));
+        const word_ok = !word or (!wordBefore(input, span.start, self.options.unicode) and !wordAt(input, span.end, self.options.unicode));
         const line_ok = !self.options.whole_line or (lineStart(input, span.start, self.options) and lineEnd(input, span.end, self.options));
         return boundaries and word_ok and line_ok;
     }
@@ -404,6 +453,12 @@ pub const Matcher = struct {
         };
         var source: std.ArrayList(u8) = .empty;
         defer source.deinit(self.allocator);
+        var inspected: rust_syntax.Inspection = .{};
+        for (self.entries) |entry| if (entry == .regular) {
+            inspected.has_anchors = inspected.has_anchors or entry.regular.source_anchor;
+            inspected.has_crlf_anchors = inspected.has_crlf_anchors or entry.regular.source_crlf_anchor;
+            inspected.has_absolute_anchors = inspected.has_absolute_anchors or entry.regular.source_absolute_anchor;
+        };
         for (patterns, 0..) |pattern, index| {
             if (index != 0) try source.append(self.allocator, '|');
             try source.appendSlice(self.allocator, "(?:");
@@ -417,8 +472,8 @@ pub const Matcher = struct {
         const fixed = self.options.fixed_strings;
         self.options.fixed_strings = false;
         defer self.options.fixed_strings = fixed;
-        var regular = self.compileRegular(source.items, insensitive) catch |err| switch (err) {
-            error.InvalidRegex, error.RegexLimitExceeded, error.UnsupportedRegexFeature => return null,
+        var regular = self.compileRegular(source.items, insensitive, inspected) catch |err| switch (err) {
+            error.InvalidRegex, error.RegexLimitExceeded, error.UnsupportedRegexFeature, error.LineTerminatorInPattern, error.BannedByteInPattern => return null,
             else => return err,
         };
         errdefer regular.deinit(self.allocator);
@@ -491,19 +546,21 @@ pub const Matcher = struct {
         return .{ .matcher = self, .input = input };
     }
 
-    fn compileRegular(self: *Matcher, pattern: []const u8, insensitive: bool) !Regular {
+    fn compileRegular(self: *Matcher, pattern: []const u8, insensitive: bool, inspected: rust_syntax.Inspection) !Regular {
         const escaped = if (self.options.fixed_strings) try regexz.escape(self.allocator, pattern) else null;
         defer if (escaped) |bytes| self.allocator.free(bytes);
         var mapped_names = try names_mod.lower(self.allocator, escaped orelse pattern);
         defer mapped_names.deinit(self.allocator);
         var lowered_flags: ?unicode_flags.Lowered = null;
         const lowered = if (unicode_flags.needs(mapped_names.source, self.options.unicode)) blk: {
-            lowered_flags = try unicode_flags.lower(self.allocator, mapped_names.source, .{ .unicode = self.options.unicode, .insensitive = insensitive, .dotall = self.options.dotall, .crlf = self.options.crlf });
+            lowered_flags = try unicode_flags.lower(self.allocator, mapped_names.source, .{ .unicode = self.options.unicode, .insensitive = insensitive, .dotall = self.options.dotall, .crlf = self.options.crlf, .multiline = true, .terminator = if (self.options.multiline) '\n' else self.options.terminator });
             break :blk lowered_flags.?.bytes;
         } else try lowerPattern(self.allocator, mapped_names.source, self.options);
         defer if (lowered_flags) |*flags| flags.deinit(self.allocator) else self.allocator.free(lowered);
         const byte_mode = if (lowered_flags) |flags| flags.byte_mode else false;
-        if (byte_mode and self.options.word and self.options.unicode) return error.UnsupportedRegexFeature;
+        const ascii_assertions = if (byte_mode) try lowerAsciiAssertions(self.allocator, lowered) else null;
+        defer if (ascii_assertions) |bytes| self.allocator.free(bytes);
+        const word = self.options.word and !self.options.whole_line;
         var source: std.ArrayList(u8) = .empty;
         defer source.deinit(self.allocator);
         // Rust's CRLF mode recognizes CR, LF and CRLF as line breaks and
@@ -518,19 +575,44 @@ pub const Matcher = struct {
         if (self.options.dotall) try source.appendSlice(self.allocator, "(?s)");
         if (byte_mode) try source.appendSlice(self.allocator, "\\G(*COMMIT)(?:\\C)*?\\K(?:");
         if (self.options.whole_line) try source.appendSlice(self.allocator, "^(?:");
-        if (self.options.word) {
+        if (word) {
+            if (byte_mode and self.options.unicode) try appendWordBefore(self.allocator, &source);
             try source.appendSlice(self.allocator, if (self.options.unicode) "(?<!" ++ word_class ++ ")(?:" else "(?<![A-Za-z0-9_])(?:");
         }
-        try source.appendSlice(self.allocator, lowered);
-        if (self.options.word) try source.appendSlice(self.allocator, if (self.options.unicode) ")(?!" ++ word_class ++ ")" else ")(?![A-Za-z0-9_])");
+        try source.appendSlice(self.allocator, ascii_assertions orelse lowered);
+        if (word) try source.appendSlice(self.allocator, if (self.options.unicode) ")(?!" ++ word_class ++ ")" else ")(?![A-Za-z0-9_])");
+        // A Unicode body can also backtrack from a consuming branch to an
+        // empty branch before malformed input. Reject its invalid right
+        // neighbour in the VM so accepts does not skip that same-start retry.
+        if (word and self.options.unicode) try source.appendSlice(self.allocator, unicode_flags.scalar_after);
         if (self.options.whole_line) try source.appendSlice(self.allocator, ")$");
         if (byte_mode) try source.appendSlice(self.allocator, ")");
         var regex = try regexz.Regex.init(self.allocator, source.items, .{ .unicode_perl_classes = self.options.unicode or lowered_flags != null, .dollar_endonly = true });
         errdefer regex.deinit();
         try mapped_names.restore(&regex);
+        const cached_required_literal = metadata.hasRequiredLiteral(regex.program, byte_mode);
+        const nonempty_start = !regex.program.first.empty;
         const metadata_limit = if (lowered_flags) |flags| try flags.patch(&regex) else regex.program.instructions.len;
-        if (self.options.banned_byte) |byte| try checkBannedByte(self.allocator, regex.program, byte);
-        if (!self.options.multiline) try checkLineTerminator(self.allocator, regex.program, self.options);
+        var metadata_main = if (regex.program.extended) try metadata.mainInstructions(self.allocator, regex.program) else null;
+        errdefer if (metadata_main) |main| self.allocator.free(main);
+        if (self.options.banned_byte) |byte| try metadata.checkBannedByte(self.allocator, regex.program, metadata_main, byte);
+        var byte_mask: ?[4]u64 = if (byte_mode) lowered_flags.?.byte_mask else null;
+        if (!self.options.multiline) {
+            try metadata.checkLineTerminator(self.allocator, regex.program, metadata_main, self.options);
+            try metadata.stripLineTerminator(&regex, metadata_main, metadata_limit, self.options);
+            if (byte_mask) |*mask| metadata.stripByteMask(mask, self.options);
+        }
+        if (byte_mode and word and self.options.unicode and nonempty_start)
+            _ = try metadata.addAsciiStartGuard(&regex, metadata_main, metadata_limit, byte_mask.?);
+        if (metadata_main) |main| {
+            if (main.len != regex.program.instructions.len) {
+                const rebuilt = try metadata.mainInstructions(self.allocator, regex.program);
+                self.allocator.free(main);
+                metadata_main = rebuilt;
+            }
+        }
+        const has_required_literal = cached_required_literal or
+            (word and self.options.unicode and try metadata.hasRequiredLiteralPath(self.allocator, regex.program));
         if (regex.program.ucp_word != null) {
             if (self.word_set == null) self.word_set = try makeWordSet(self.allocator);
             regex.program.ucp_word = self.word_set;
@@ -538,9 +620,67 @@ pub const Matcher = struct {
         const source_literal = if (self.options.fixed_strings or plainLiteral(pattern)) try self.allocator.dupe(u8, pattern) else null;
         errdefer if (source_literal) |bytes| self.allocator.free(bytes);
         const captures = try regexz.Captures.init(self.allocator, regex.program);
-        return .{ .regex = regex, .captures = captures, .source_literal = source_literal, .allows_byte_matches = byte_mode, .byte_mask = if (byte_mode) lowered_flags.?.byte_mask else null, .metadata_instruction_limit = metadata_limit };
+        return .{ .regex = regex, .captures = captures, .source_literal = source_literal, .allows_byte_matches = byte_mode, .byte_mask = byte_mask, .metadata_instruction_limit = metadata_limit, .metadata_main = metadata_main, .source_anchor = inspected.has_anchors, .source_crlf_anchor = inspected.has_crlf_anchors, .source_absolute_anchor = inspected.has_absolute_anchors, .has_required_literal = has_required_literal };
     }
 };
+
+/// Match regex-automata's bounded reverse UTF-8 decoder, including its valid
+/// scalar followed by continuation bytes. The total preceding width cannot
+/// exceed four bytes. Keeping this in the VM preserves same-start retries.
+fn appendWordBefore(allocator: std.mem.Allocator, source: *std.ArrayList(u8)) !void {
+    try source.appendSlice(allocator, "(?:(?<=" ++ nonword_class ++ ")");
+    const widths = [_][]const u8{ "[\\x{0}-\\x{7F}]", "[\\x{80}-\\x{7FF}]", "[\\x{800}-\\x{FFFF}]" };
+    for (widths, 1..) |range, width| {
+        try source.appendSlice(allocator, "|(?<=[" ++ nonword_class ++ "&&");
+        try source.appendSlice(allocator, range);
+        try source.appendSlice(allocator, "]");
+        try appendContinuation(allocator, source);
+        // Factor the byte atom once per scalar width. A marker range cannot
+        // use VM.consume, which decodes UTF-8 instead of comparing raw bytes.
+        var repeat: [12]u8 = undefined;
+        try source.appendSlice(allocator, try std.fmt.bufPrint(&repeat, "{{1,{d}}})", .{4 - width}));
+    }
+    try source.appendSlice(allocator, "|\\A)");
+}
+
+/// Reuse unicode_flags.patch's provenance tag for a generated byte atom.
+/// This inspection atom is deliberately absent from the body's byte_mask.
+fn appendContinuation(allocator: std.mem.Allocator, source: *std.ArrayList(u8)) !void {
+    try source.appendSlice(allocator, "(?>(?=)(?:");
+    for (0x80..0xc0) |byte| {
+        if (byte != 0x80) try source.append(allocator, '|');
+        var buffer: [20]u8 = undefined;
+        try source.appendSlice(allocator, try std.fmt.bufPrint(&buffer, "\\x{{{x}}}", .{0xf0000 + byte}));
+    }
+    try source.appendSlice(allocator, "))");
+}
+
+/// regexz's ASCII boundary uses decoded previous_rune. Rust's ASCII boundary
+/// compares adjacent bytes, so a continuation byte after 'o' is a non-word
+/// neighbour. ASCII class lookarounds check the exact byte position instead.
+fn lowerAsciiAssertions(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
+    const boundary = "(?aW:\\b)";
+    const nonboundary = "(?aW:\\B)";
+    if (std.mem.indexOf(u8, source, boundary) == null and std.mem.indexOf(u8, source, nonboundary) == null) return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var at: usize = 0;
+    var class_depth: usize = 0;
+    while (at < source.len) {
+        if (class_depth == 0 and (std.mem.startsWith(u8, source[at..], boundary) or std.mem.startsWith(u8, source[at..], nonboundary))) {
+            try out.appendSlice(allocator, if (source[at + 6] == 'b') "(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))" else "(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))");
+            at += boundary.len;
+            continue;
+        }
+        const byte = source[at];
+        const length: usize = if (byte == '\\' and at + 1 < source.len) 2 else 1;
+        if (byte == '[') class_depth += 1;
+        if (byte == ']' and class_depth != 0) class_depth -= 1;
+        try out.appendSlice(allocator, source[at..][0..length]);
+        at += length;
+    }
+    return try out.toOwnedSlice(allocator);
+}
 
 fn plainLiteral(pattern: []const u8) bool {
     return std.mem.indexOfAny(u8, pattern, "\\.+*?()|[]{}^$") == null;
@@ -688,6 +828,13 @@ fn lowerPattern(allocator: std.mem.Allocator, pattern: []const u8, options: Opti
                 index += 1;
                 continue;
             }
+            if (byte == '.' and class_depth == 0 and options.unicode and !options.multiline and options.terminator == 0) {
+                // NUL line mode strips NUL in addition to the ordinary LF
+                // dot exclusion; regexz's (*NUL) alone would permit LF.
+                try out.appendSlice(allocator, if (options.dotall) "[^\\x00]" else "[^\\n\\x00]");
+                index += 1;
+                continue;
+            }
         }
         try out.append(allocator, byte);
         index += 1;
@@ -709,126 +856,6 @@ fn makeWordSet(allocator: std.mem.Allocator) !regexz.model.Set {
     return error.UnsupportedRegexFeature;
 }
 
-const Ban = struct {
-    first: u8,
-    second: ?u8 = null,
-
-    fn matches(self: Ban, rune: u21) bool {
-        return rune == self.first or (if (self.second) |second| rune == second else false);
-    }
-};
-
-fn lineBan(options: Options) Ban {
-    // CRLF mode takes precedence over a byte terminator, as in ripgrep.
-    return if (options.crlf) .{ .first = '\r', .second = '\n' } else .{ .first = options.terminator };
-}
-
-fn setOnlyBanned(set: regexz.model.Set, ban: Ban) bool {
-    if (set.ranges.len == 0) return false;
-    for (set.ranges) |range| {
-        var rune: u21 = range.first;
-        while (true) : (rune += 1) {
-            if (!ban.matches(rune)) return false;
-            if (rune == range.last) break;
-        }
-    }
-    return true;
-}
-
-const ClassAlternation = struct {
-    next: ?usize = null,
-    has_allowed: bool = false,
-    has_banned: bool = false,
-    leaves: std.ArrayList(usize) = .empty,
-};
-
-/// Rust HIR merges an alternation made entirely of character classes into a
-/// single class. Preserve that rule: `\n|a` is allowed, `\n|ab` is rejected.
-fn collectClassAlternation(allocator: std.mem.Allocator, instructions: []const regexz.model.Instruction, index: usize, ban: Ban, summary: *ClassAlternation) std.mem.Allocator.Error!bool {
-    const next: usize = switch (instructions[index]) {
-        .split => |split| {
-            if (!split.alternation) return false;
-            return try collectClassAlternation(allocator, instructions, split.left, ban, summary) and
-                try collectClassAlternation(allocator, instructions, split.right, ban, summary);
-        },
-        .literal_byte => |literal| blk: {
-            summary.has_allowed = summary.has_allowed or !ban.matches(literal.value);
-            summary.has_banned = summary.has_banned or ban.matches(literal.value);
-            break :blk literal.next;
-        },
-        .literal_rune => |literal| blk: {
-            summary.has_allowed = summary.has_allowed or !ban.matches(literal.value);
-            summary.has_banned = summary.has_banned or ban.matches(literal.value);
-            break :blk literal.next;
-        },
-        .consume => |consume| blk: {
-            summary.has_allowed = summary.has_allowed or (consume.set.ranges.len != 0 and !setOnlyBanned(consume.set, ban));
-            summary.has_banned = summary.has_banned or setOnlyBanned(consume.set, ban);
-            break :blk consume.next;
-        },
-        else => return false,
-    };
-    if (summary.next) |previous| {
-        if (previous != next) return false;
-    } else summary.next = next;
-    try summary.leaves.append(allocator, index);
-    return true;
-}
-
-/// Check decoded consuming atoms, so hex/Unicode escapes and singleton
-/// nested classes have the same behavior as literal line terminators.
-fn checkLineTerminator(allocator: std.mem.Allocator, program: regexz.Program, options: Options) !void {
-    checkBan(allocator, program, lineBan(options)) catch |err| {
-        if (err == error.BannedByteInPattern) return error.LineTerminatorInPattern;
-        return err;
-    };
-}
-
-fn checkBannedByte(allocator: std.mem.Allocator, program: regexz.Program, byte: u8) !void {
-    try checkBan(allocator, program, .{ .first = byte });
-}
-
-fn checkBan(allocator: std.mem.Allocator, program: regexz.Program, ban: Ban) !void {
-    const instructions = program.instructions;
-    const joined = try allocator.alloc(bool, instructions.len);
-    defer allocator.free(joined);
-    @memset(joined, false);
-    const nested_alternation = try allocator.alloc(bool, instructions.len);
-    defer allocator.free(nested_alternation);
-    @memset(nested_alternation, false);
-    for (instructions) |instruction| {
-        if (instruction == .split and instruction.split.alternation) {
-            const split = instruction.split;
-            if (instructions[split.left] == .split and instructions[split.left].split.alternation) nested_alternation[split.left] = true;
-            if (instructions[split.right] == .split and instructions[split.right].split.alternation) nested_alternation[split.right] = true;
-        }
-    }
-    var summary: ClassAlternation = .{};
-    defer summary.leaves.deinit(allocator);
-    for (instructions, 0..) |instruction, index| {
-        if (instruction != .split or !instruction.split.alternation or nested_alternation[index]) continue;
-        summary.next = null;
-        summary.has_allowed = false;
-        summary.has_banned = false;
-        summary.leaves.clearRetainingCapacity();
-        if (try collectClassAlternation(allocator, instructions, index, ban, &summary)) {
-            if (!summary.has_allowed and summary.has_banned) return error.BannedByteInPattern;
-            for (summary.leaves.items) |leaf| joined[leaf] = true;
-        }
-    }
-    for (instructions, 0..) |instruction, index| {
-        if (joined[index]) continue;
-        const banned = switch (instruction) {
-            .literal_byte => |literal| ban.matches(literal.value),
-            .literal_rune => |literal| ban.matches(literal.value),
-            .consume => |consume| setOnlyBanned(consume.set, ban),
-            .star => |star| setOnlyBanned(star.set, ban),
-            else => false,
-        };
-        if (banned) return error.BannedByteInPattern;
-    }
-}
-
 const Rune = struct { value: u21, len: usize };
 fn runeAt(input: []const u8, at: usize) ?Rune {
     if (at >= input.len) return null;
@@ -838,13 +865,11 @@ fn runeAt(input: []const u8, at: usize) ?Rune {
 }
 
 fn runeBefore(input: []const u8, at: usize) ?Rune {
-    var length: usize = 1;
-    while (length <= @min(at, 4)) : (length += 1) {
-        if (runeAt(input, at - length)) |rune| {
-            if (rune.len == length) return rune;
-        }
-    }
-    return null;
+    if (at == 0) return null;
+    var start = at - 1;
+    const limit = at -| 4;
+    while (start > limit and input[start] & 0xc0 == 0x80) start -= 1;
+    return runeAt(input[0..at], start);
 }
 
 fn isBoundary(input: []const u8, at: usize) bool {
@@ -880,6 +905,7 @@ fn isWord(rune: u21, unicode_enabled: bool) bool {
 }
 
 fn wordBefore(input: []const u8, at: usize, unicode_enabled: bool) bool {
+    if (!unicode_enabled) return at != 0 and isWord(input[at - 1], false);
     const rune = runeBefore(input, at) orelse return false;
     return isWord(rune.value, unicode_enabled);
 }
@@ -1222,19 +1248,15 @@ test "capture names are owned by compiled patterns and duplicates across pattern
     try std.testing.expectEqualStrings("aaa", matched.namedGroup("owned").?);
     try std.testing.expectError(error.DuplicateCaptureName, Matcher.init(std.testing.allocator, &.{ "(?P<same>a)", "(?P<same>b)" }, .{}));
 
-    var extended = try Matcher.init(std.testing.allocator, &.{"(?=a)(?P<look>a)"}, .{});
-    defer extended.deinit();
-    try std.testing.expectEqualStrings("a", (try extended.findCaptures("a", 0)).?.namedGroup("look").?);
-
-    // Explicit regexz duplicate-name syntax remains available inside a single
-    // pattern. Collection-level duplicate names remain an initialization error.
-    var repeated = try Matcher.init(std.testing.allocator, &.{"(?J)(?:(?<name>a)|(?<name>b))"}, .{});
+    try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?=a)(?P<look>a)"}, .{}));
+    try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?J)(?:(?<name>a)|(?<name>b))"}, .{}));
+    var repeated = try Matcher.init(std.testing.allocator, &.{"(?:(?<left>a)|(?<right>b))"}, .{});
     defer repeated.deinit();
-    try std.testing.expectEqual(@as(?usize, 1), repeated.groupIndex("name"));
-    try std.testing.expectEqualStrings("name", repeated.groupName(2).?);
+    try std.testing.expectEqual(@as(?usize, 1), repeated.groupIndex("left"));
+    try std.testing.expectEqualStrings("right", repeated.groupName(2).?);
     const participating = (try repeated.findCaptures("b", 0)).?;
     try std.testing.expect(participating.group(1) == null);
-    try std.testing.expectEqualStrings("b", participating.namedGroup("name").?);
+    try std.testing.expectEqualStrings("b", participating.namedGroup("right").?);
 }
 
 test "findCaptures executes a winning VM search once" {
@@ -1246,8 +1268,21 @@ test "findCaptures executes a winning VM search once" {
             return .proceed;
         }
     };
-    var matcher = try Matcher.init(std.testing.allocator, &.{"\\A(?C1)(?P<value>a+)"}, .{});
+    var matcher = try Matcher.init(std.testing.allocator, &.{"\\A(?-u:(?P<value>a+))"}, .{});
     defer matcher.deinit();
+    // Instrument the generated scan prefix, keeping the public pattern valid
+    // Rust syntax. Each VM search traverses this instruction exactly once.
+    const instructions = @constCast(matcher.entries[0].regular.regex.program.instructions);
+    matcher.entries[0].regular.regex.program.callouts = &.{.{ .number = 1 }};
+    var instrumented = false;
+    for (instructions) |*instruction| {
+        if (instruction.* != .commit) continue;
+        const next = instruction.commit;
+        instruction.* = .{ .callout = .{ .id = 0, .next = next } };
+        instrumented = true;
+        break;
+    }
+    try std.testing.expect(instrumented);
     var counter: Counter = .{};
     matcher.entries[0].regular.regex.limits.callout = .{ .context = &counter, .function = Counter.call };
     const matched = (try matcher.findCaptures("aaa", 0)).?;
@@ -1296,14 +1331,14 @@ test "literal find and capture views need no allocation after initialization" {
     try std.testing.expectEqual(initialized_allocations, failing.alloc_index);
 }
 
-test "multiline dispatch excludes proven ordinary consumers and retains assertions" {
-    for ([_][]const u8{ "alpha", "a*", "", "^alpha$", "\\w+" }) |pattern| {
+test "multiline dispatch keeps source anchors and consuming terms distinct from empty word assertions" {
+    for ([_][]const u8{ "alpha", "a*", "", "\\w+", "\\b", "\\B", "(?-u:)", "(?-u:\\b)" }) |pattern| {
         var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{ .multiline = true });
         defer matcher.deinit();
         try std.testing.expect(!matcher.canMatchTerminator('\n'));
         try std.testing.expect(!matcher.multilineWithMatcher('\n'));
     }
-    for ([_][]const u8{ "$", "aaa\nbbb", "\\s+", "(?s)." }) |pattern| {
+    for ([_][]const u8{ "$", "^alpha$", "aaa\nbbb", "\\s+", "(?s)." }) |pattern| {
         var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{ .multiline = true });
         defer matcher.deinit();
         try std.testing.expect(matcher.canMatchTerminator('\n'));
@@ -1394,8 +1429,8 @@ test "byte lowering metadata ignores artificial scan prefix and reports limits" 
     defer crossing.deinit();
     try std.testing.expect(crossing.multilineWithMatcher('\n'));
     try std.testing.expectError(error.UnsupportedRegexFeature, Matcher.init(std.testing.allocator, &.{"(?-u:\\pL)"}, .{}));
-    try std.testing.expectError(error.UnsupportedRegexFeature, Matcher.init(std.testing.allocator, &.{"(?-u:(?=a)a)"}, .{}));
-    try std.testing.expectError(error.UnsupportedRegexFeature, Matcher.init(std.testing.allocator, &.{"(?<=(?-u:a))b"}, .{}));
+    try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?-u:(?=a)a)"}, .{}));
+    try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?<=(?-u:a))b"}, .{}));
     try expectSpan(&.{"(?-u:a)\\x{F0000}"}, .{}, "a\u{f0000}", 0, .{ .start = 0, .end = 5 });
     try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?-u:[é])"}, .{}));
     try std.testing.expectError(error.InvalidRegex, Matcher.init(std.testing.allocator, &.{"(?-u:[\\x{FF}])"}, .{}));

@@ -121,7 +121,7 @@ pub fn runWithWorkspace(allocator: std.mem.Allocator, options: types.Options, ma
             const segment = bytes[from..end];
             try checkLineSize(reader_options, partial.items.len, segment.len);
             if (partial.items.len == 0) {
-                try state.push(matcher, segment, true);
+                try state.pushInBuffer(matcher, bytes, from, end, true);
             } else {
                 try partial.appendSlice(allocator, segment);
                 try state.push(matcher, partial.items, true);

@@ -7,6 +7,7 @@ const Matcher = matcher_mod.Matcher;
 const CaptureMatch = matcher_mod.CaptureMatch;
 const Span = matcher_mod.Span;
 const matches = @import("matches.zig");
+const Event = @import("../search/types.zig").Event;
 
 pub const Replacement = struct {
     allocator: std.mem.Allocator,
@@ -149,6 +150,15 @@ pub const Replacer = struct {
         return self.renderIterator(&iterator, input, 0, end, input[end..]);
     }
 
+    /// Preserve a borrowed event's preceding matching context while rendering
+    /// only this source line. Original spans retain prefix coordinates, with
+    /// source_offset identifying the beginning of the emitted line.
+    pub fn renderEvent(self: *Replacer, matcher: *Matcher, event: Event) !View {
+        var iterator = matches.Iterator.initEvent(matcher, event, self.terminator, self.crlf);
+        const end = iterator.end - iterator.source_start;
+        return self.renderIterator(&iterator, iterator.input, iterator.source_start, iterator.end, event.bytes[end..]);
+    }
+
     /// Range bounds must cover every accepted consuming match. Cross-boundary
     /// matches return InvalidMatchRange rather than being clipped. Capture
     /// offsets remain absolute in full_input; transformed spans are view-local.
@@ -258,6 +268,28 @@ test "replacer tracks original and changed-length spans and preserves CRLF" {
     try std.testing.expectEqual(Span{ .start = 13, .end = 19 }, grown.spans[1]);
 }
 
+test "replacer event rendering preserves prefix captures and original EOF filtering" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"\\A|(bar)$"}, .{});
+    defer matcher.deinit();
+    const input = "foo\nbar\nfollowing\n";
+    var replacer = try Replacer.init(std.testing.allocator, "<$1>");
+    defer replacer.deinit();
+    const view = try replacer.renderEvent(&matcher, .{ .kind = .match, .bytes = input[4..8], .matching = .{ .buffer = input, .start = 4 } });
+    try std.testing.expectEqualStrings("<bar>\n", view.bytes);
+    try std.testing.expectEqual(@as(usize, 4), view.source_offset);
+    try std.testing.expectEqualSlices(Span, &.{.{ .start = 4, .end = 7 }}, view.original_spans);
+    try std.testing.expectEqualSlices(Span, &.{.{ .start = 0, .end = 5 }}, view.spans);
+    var anchor = try Matcher.init(std.testing.allocator, &.{"\\A|\\z"}, .{});
+    defer anchor.deinit();
+    const eof_input = "head\ntail";
+    const eof = try replacer.renderEvent(&anchor, .{ .kind = .match, .bytes = eof_input[5..], .matching = .{ .buffer = eof_input, .start = 5 } });
+    try std.testing.expectEqualStrings("tail", eof.bytes);
+    try std.testing.expectEqual(@as(usize, 0), eof.spans.len);
+    replacer.crlf = true;
+    const crlf_input = "head\nab\r";
+    try std.testing.expectEqualStrings("ab\r", (try replacer.renderEvent(&anchor, .{ .kind = .match, .bytes = crlf_input[5..], .matching = .{ .buffer = crlf_input, .start = 5 } })).bytes);
+}
+
 test "replacer handles empty templates and terminated versus physical EOF matches" {
     var matcher = try Matcher.init(std.testing.allocator, &.{""}, .{});
     defer matcher.deinit();
@@ -281,7 +313,7 @@ test "replacer handles empty templates and terminated versus physical EOF matche
 }
 
 test "range rendering retains multiline captures and reports crossing bounds" {
-    var matcher = try Matcher.init(std.testing.allocator, &.{"(?<=head\n)(aaa\nbbb)(?=\ntail)"}, .{ .multiline = true });
+    var matcher = try Matcher.init(std.testing.allocator, &.{"(aaa\\nbbb)"}, .{ .multiline = true });
     defer matcher.deinit();
     const input = "head\naaa\nbbb\ntail\n";
     var replacer = try Replacer.init(std.testing.allocator, "X\nY");
@@ -291,6 +323,13 @@ test "range rendering retains multiline captures and reports crossing bounds" {
     try std.testing.expectEqual(@as(usize, 5), view.source_offset);
     try std.testing.expectEqual(Span{ .start = 5, .end = 12 }, view.original_spans[0]);
     try std.testing.expectEqual(Span{ .start = 0, .end = 3 }, view.spans[0]);
+    const capture = (try matcher.findCaptures(input, 5)).?;
+    try std.testing.expectEqualStrings(input, capture.input);
+    try std.testing.expectEqual(Span{ .start = 5, .end = 12 }, capture.span);
+    try std.testing.expectEqualStrings("aaa\nbbb", capture.group(1).?);
+    var captured = try Replacer.init(std.testing.allocator, "<$1>");
+    defer captured.deinit();
+    try std.testing.expectEqualStrings("<aaa\nbbb>\n", (try captured.renderRange(&matcher, input, 5, 13, false)).bytes);
     var crossing = try Matcher.init(std.testing.allocator, &.{"aaa\nbbb\ntail"}, .{ .multiline = true });
     defer crossing.deinit();
     try std.testing.expectError(error.InvalidMatchRange, replacer.renderRange(&crossing, input, 5, 13, false));

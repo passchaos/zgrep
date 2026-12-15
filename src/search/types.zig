@@ -36,6 +36,12 @@ pub const Options = struct {
 };
 
 pub const GroupRange = struct { start: u64, end: u64 };
+pub const MatchContext = struct {
+    /// Borrowed source buffer containing the event line. Valid only while the
+    /// sink callback runs; start is the line's byte offset within this buffer.
+    buffer: []const u8,
+    start: usize,
+};
 pub const Event = struct {
     kind: enum { match, context, context_break, binary },
     bytes: []const u8 = "",
@@ -48,6 +54,9 @@ pub const Event = struct {
     /// records according to actual crossing submatches. Absent on ordinary
     /// lines and context events.
     group: ?GroupRange = null,
+    /// Preserve preceding bytes when printers rediscover matches in a line.
+    /// Null permits callers to construct independent single-line events.
+    matching: ?MatchContext = null,
 };
 
 pub const Sink = struct {

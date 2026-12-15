@@ -1,12 +1,29 @@
-//! Adapt scoped Rust u flags to regexz's Unicode and byte instructions.
+//! Adapt Rust flags to regexz's Unicode and byte instructions.
 //! Byte programs reuse the bounded VM; no separate regex engine is added.
 const std = @import("std");
 const regexz = @import("regexz");
 const marker_base: u21 = 0xf0000;
 const word = "[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\x{200c}\\x{200d}]";
 const nonword = "[^\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\x{200c}\\x{200d}]";
-pub const Options = struct { unicode: bool, insensitive: bool, dotall: bool, crlf: bool };
-const State = struct { unicode: bool, insensitive: bool, dotall: bool, extended: bool = false };
+/// Unicode non-boundaries and CLI word halves must distinguish an invalid
+/// UTF-8 neighbour from a decoded non-word scalar. These guards also reject
+/// continuation positions.
+/// Keep them in the VM so a rejected end can retry an alternative at the
+/// same start, before Matcher applies its final adjacency check.
+pub const scalar_before = "(?:(?<=[\\s\\S])|\\A)";
+pub const scalar_after = "(?:(?=[\\s\\S])|\\z)";
+pub const Options = struct {
+    unicode: bool,
+    insensitive: bool,
+    dotall: bool,
+    crlf: bool,
+    /// Regex m, independently of the CLI's multiline search mode.
+    multiline: bool = true,
+    /// LF normally, or the configured line terminator for line searches.
+    /// Rust's R assertions ignore this option.
+    terminator: u8 = '\n',
+};
+const State = struct { unicode: bool, insensitive: bool, dotall: bool, crlf: bool, multiline: bool, extended: bool = false };
 const Mask = [4]u64;
 
 pub const Lowered = struct {
@@ -75,11 +92,11 @@ pub fn needs(pattern: []const u8, unicode: bool) bool {
             at += 1;
             continue;
         }
+        if (pattern[at] == '[' and pattern[at + 1] == ':') return true;
         if (pattern[at] != '(' or pattern[at + 1] != '?') continue;
         var end = at + 2;
-        var has_u = false;
-        while (end < pattern.len and std.mem.indexOfScalar(u8, "uimsxUJnr-", pattern[end]) != null) : (end += 1) has_u = has_u or pattern[end] == 'u';
-        if (has_u and end < pattern.len and (pattern[end] == ':' or pattern[end] == ')')) return true;
+        while (end < pattern.len and std.mem.indexOfScalar(u8, "uimsxUR-", pattern[end]) != null) : (end += 1) {}
+        if (end > at + 2 and end < pattern.len and (pattern[end] == ':' or pattern[end] == ')')) return true;
     }
     return false;
 }
@@ -88,8 +105,8 @@ pub fn lower(allocator: std.mem.Allocator, pattern: []const u8, options: Options
     var engine: Lowerer = .{
         .allocator = allocator,
         .pattern = pattern,
-        .state = .{ .unicode = options.unicode, .insensitive = options.insensitive, .dotall = options.dotall },
-        .crlf = options.crlf,
+        .state = .{ .unicode = options.unicode, .insensitive = options.insensitive, .dotall = options.dotall, .crlf = options.crlf, .multiline = options.multiline },
+        .terminator = options.terminator,
     };
     errdefer engine.out.deinit(allocator);
     try engine.run();
@@ -102,7 +119,7 @@ const Lowerer = struct {
     pattern: []const u8,
     out: std.ArrayList(u8) = .empty,
     state: State,
-    crlf: bool,
+    terminator: u8,
     stack: [64]State = undefined,
     depth: usize = 0,
     byte_mode: bool = false,
@@ -144,37 +161,30 @@ const Lowerer = struct {
                 try self.literal(&at, true);
                 continue;
             }
-            if (self.state.extended and byte == '#') {
-                const end = std.mem.indexOfScalarPos(u8, self.pattern, at, '\n') orelse self.pattern.len;
-                try self.append(self.pattern[at..end]);
-                at = end;
-                continue;
-            }
-            if (self.state.extended and std.ascii.isWhitespace(byte)) {
-                try self.out.append(self.allocator, byte);
-                at += 1;
-                continue;
-            }
+            if (self.state.extended and try skipExtended(self.pattern, &at)) continue;
             if (byte == '(') {
-                if (try self.flags(&at)) continue;
+                var header = at + 1;
+                if (self.state.extended) while (header < self.pattern.len and try skipExtended(self.pattern, &header)) {};
+                if (try self.flags(&at, header)) continue;
                 if (std.mem.startsWith(u8, self.pattern[at..], "(?#")) {
                     const end = std.mem.indexOfScalarPos(u8, self.pattern, at + 3, ')') orelse return error.InvalidRegex;
                     try self.append(self.pattern[at .. end + 1]);
                     at = end + 1;
                     continue;
                 }
-                if (at + 1 < self.pattern.len and self.pattern[at + 1] == '*') return error.UnsupportedRegexFeature;
-                var end = at + 1;
-                if (std.mem.startsWith(u8, self.pattern[at..], "(?P<")) {
-                    end = (std.mem.indexOfScalarPos(u8, self.pattern, at + 4, '>') orelse return error.InvalidRegex) + 1;
-                } else if (std.mem.startsWith(u8, self.pattern[at..], "(?<") and at + 3 < self.pattern.len and self.pattern[at + 3] != '=' and self.pattern[at + 3] != '!') {
-                    end = (std.mem.indexOfScalarPos(u8, self.pattern, at + 3, '>') orelse return error.InvalidRegex) + 1;
-                } else if (std.mem.startsWith(u8, self.pattern[at..], "(?")) {
-                    if (at + 2 < self.pattern.len and self.pattern[at + 2] == ':') end = at + 3 else if (!self.state.unicode) return error.UnsupportedRegexFeature;
-                    if (end == at + 1) self.extended_groups = true;
+                if (header < self.pattern.len and self.pattern[header] == '*') return error.UnsupportedRegexFeature;
+                var end = header;
+                if (std.mem.startsWith(u8, self.pattern[header..], "?P<")) {
+                    end = (std.mem.indexOfScalarPos(u8, self.pattern, header + 3, '>') orelse return error.InvalidRegex) + 1;
+                } else if (std.mem.startsWith(u8, self.pattern[header..], "?<") and header + 2 < self.pattern.len and self.pattern[header + 2] != '=' and self.pattern[header + 2] != '!') {
+                    end = (std.mem.indexOfScalarPos(u8, self.pattern, header + 2, '>') orelse return error.InvalidRegex) + 1;
+                } else if (std.mem.startsWith(u8, self.pattern[header..], "?")) {
+                    if (header + 1 < self.pattern.len and self.pattern[header + 1] == ':') end = header + 2 else if (!self.state.unicode) return error.UnsupportedRegexFeature;
+                    if (end == header) self.extended_groups = true;
                 }
                 try self.push();
-                try self.append(self.pattern[at..end]);
+                try self.append("(");
+                try self.append(self.pattern[header..end]);
                 at = end;
                 continue;
             }
@@ -187,30 +197,34 @@ const Lowerer = struct {
                 continue;
             }
             if (byte == '[') {
-                const end = try classEnd(self.pattern, at);
-                if (self.state.unicode) try self.unicodeClass(self.pattern[at..end]) else try self.byteClass(self.pattern[at..end]);
+                const end = try classEnd(self.pattern, at, self.state.extended);
+                var normalized: std.ArrayList(u8) = .empty;
+                defer normalized.deinit(self.allocator);
+                const text = if (self.state.extended) blk: {
+                    try self.normalizeExtended(&normalized, self.pattern[at..end]);
+                    break :blk normalized.items;
+                } else self.pattern[at..end];
+                if (self.state.unicode) try self.unicodeClass(text) else try self.byteClass(text);
                 at = end;
                 continue;
             }
-            if (byte == '.' and !self.state.unicode) {
-                var allowed: [256]bool = @splat(true);
-                if (!self.state.dotall) {
-                    allowed['\n'] = false;
-                    if (self.crlf) allowed['\r'] = false;
-                }
-                try self.byteSet(allowed);
+            if (byte == '.') {
+                try self.dot();
+                at += 1;
+                continue;
+            }
+            if (byte == '^' or byte == '$') {
+                try self.anchor(byte);
                 at += 1;
                 continue;
             }
             if (byte == '{') {
-                if (at + 1 < self.pattern.len and (std.ascii.isDigit(self.pattern[at + 1]) or self.pattern[at + 1] == ',')) {
-                    const end = std.mem.indexOfScalarPos(u8, self.pattern, at + 1, '}') orelse return error.InvalidRegex;
-                    try self.append(self.pattern[at .. end + 1]);
-                    at = end + 1;
-                    continue;
-                }
+                const end = try self.repeatEnd(at);
+                if (self.state.extended) try self.normalizeExtended(&self.out, self.pattern[at..end]) else try self.append(self.pattern[at..end]);
+                at = end;
+                continue;
             }
-            if (std.mem.indexOfScalar(u8, "*+?|.^$}", byte) != null) {
+            if (std.mem.indexOfScalar(u8, "*+?|}", byte) != null) {
                 try self.out.append(self.allocator, byte);
                 at += 1;
                 continue;
@@ -220,17 +234,18 @@ const Lowerer = struct {
         if (self.depth != 0) return error.InvalidRegex;
     }
 
-    fn flags(self: *Lowerer, at: *usize) !bool {
-        if (!std.mem.startsWith(u8, self.pattern[at.*..], "(?")) return false;
-        var end = at.* + 2;
+    fn flags(self: *Lowerer, at: *usize, header: usize) !bool {
+        if (header >= self.pattern.len or self.pattern[header] != '?') return false;
+        var end = header + 1;
         var state = self.state;
         var negative = false;
         var seen = false;
-        var positive: [16]u8 = undefined;
-        var minus: [16]u8 = undefined;
+        var positive: [7]u8 = undefined;
+        var minus: [7]u8 = undefined;
         var npositive: usize = 0;
         var nminus: usize = 0;
         var negative_flags: usize = 0;
+        var seen_flags: u8 = 0;
         while (end < self.pattern.len) : (end += 1) {
             const flag = self.pattern[end];
             if (flag == '-') {
@@ -238,18 +253,24 @@ const Lowerer = struct {
                 negative = true;
                 continue;
             }
-            if (std.mem.indexOfScalar(u8, "uimsxUJnr", flag) == null) break;
+            const flag_index = std.mem.indexOfScalar(u8, "uimsxUR", flag) orelse break;
+            const flag_mask = @as(u8, 1) << @intCast(flag_index);
+            if (seen_flags & flag_mask != 0) return error.InvalidRegex;
+            seen_flags |= flag_mask;
             seen = true;
             if (negative) negative_flags += 1;
             switch (flag) {
                 'u' => state.unicode = !negative,
                 'i' => state.insensitive = !negative,
                 's' => state.dotall = !negative,
+                'm' => state.multiline = !negative,
                 'x' => state.extended = !negative,
-                'r' => return error.UnsupportedRegexFeature,
+                'R' => state.crlf = !negative,
                 else => {},
             }
-            if (flag == 'u') continue;
+            // x is removed here: Rust also ignores whitespace and comments
+            // inside classes, and Unicode whitespace, unlike PCRE2 x/xx.
+            if (flag == 'u' or flag == 'R' or flag == 'x') continue;
             if (negative) {
                 if (nminus == minus.len) return error.InvalidRegex;
                 minus[nminus] = flag;
@@ -260,7 +281,11 @@ const Lowerer = struct {
                 npositive += 1;
             }
         }
-        if (!seen or end == self.pattern.len or (self.pattern[end] != ')' and self.pattern[end] != ':')) return false;
+        if (!seen) {
+            if (negative and end < self.pattern.len and (self.pattern[end] == ')' or self.pattern[end] == ':')) return error.InvalidRegex;
+            return false;
+        }
+        if (end == self.pattern.len or (self.pattern[end] != ')' and self.pattern[end] != ':')) return false;
         if (negative and negative_flags == 0) return error.InvalidRegex;
         const scoped = self.pattern[end] == ':';
         if (scoped) try self.push();
@@ -278,12 +303,62 @@ const Lowerer = struct {
         return true;
     }
 
+    fn dot(self: *Lowerer) !void {
+        if (self.state.unicode) {
+            try self.append(if (self.state.dotall) "[\\s\\S]" else if (self.state.crlf) "[^\\r\\n]" else "[^\\n]");
+        } else {
+            var allowed: [256]bool = @splat(true);
+            if (!self.state.dotall) {
+                allowed['\n'] = false;
+                if (self.state.crlf) allowed['\r'] = false;
+            }
+            try self.byteSet(allowed);
+        }
+    }
+
+    fn anchor(self: *Lowerer, byte: u8) !void {
+        if (!self.state.multiline) return self.append(if (byte == '^') "\\A" else "\\z");
+        if (self.state.crlf) {
+            // CR, LF and CRLF are line breaks, with no position between
+            // the CR and LF of a pair. The configured terminator is ignored.
+            try self.append(if (byte == '^') "(?:\\A|(?<=\\n)|(?<=\\r)(?!\\n))" else "(?:\\z|(?=\\r)|(?<!\\r)(?=\\n))");
+        } else {
+            var buffer: [48]u8 = undefined;
+            try self.append(if (byte == '^') try std.fmt.bufPrint(&buffer, "(?:\\A|(?<=\\x{{{x}}}))", .{self.terminator}) else try std.fmt.bufPrint(&buffer, "(?:\\z|(?=\\x{{{x}}}))", .{self.terminator}));
+        }
+    }
+
+    fn normalizeExtended(self: *Lowerer, out: *std.ArrayList(u8), text: []const u8) !void {
+        var at: usize = 0;
+        while (at < text.len) {
+            if (text[at] == '\\') {
+                if (at + 1 >= text.len) return error.InvalidRegex;
+                const begin = at;
+                at += 1;
+                _ = try scalar(text, &at);
+                try out.appendSlice(self.allocator, text[begin..at]);
+            } else if (!try skipExtended(text, &at)) {
+                const begin = at;
+                _ = try scalar(text, &at);
+                try out.appendSlice(self.allocator, text[begin..at]);
+            }
+        }
+    }
+
+    fn repeatEnd(self: *Lowerer, begin: usize) !usize {
+        var at = begin + 1;
+        while (at < self.pattern.len) {
+            if (self.state.extended and try skipExtended(self.pattern, &at)) continue;
+            if (self.pattern[at] == '}') return at + 1;
+            at += 1;
+        }
+        return error.InvalidRegex;
+    }
+
     fn literal(self: *Lowerer, at: *usize, quoted: bool) !void {
         const value = try scalar(self.pattern, at);
         if (!self.state.unicode) {
-            var encoded: [4]u8 = undefined;
-            const length = try std.unicode.utf8Encode(value, &encoded);
-            for (encoded[0..length]) |byte| try self.byteLiteral(byte);
+            try self.byteScalar(value);
         } else {
             var buffer: [16]u8 = undefined;
             if (quoted) try self.append(try std.fmt.bufPrint(&buffer, "\\x{{{x}}}", .{value})) else {
@@ -298,13 +373,12 @@ const Lowerer = struct {
         const escape_byte = self.pattern[begin + 1];
         at.* += 2;
         if (escape_byte == 'x' or escape_byte == 'u' or escape_byte == 'U') {
+            if (self.state.extended) while (at.* < self.pattern.len and try skipExtended(self.pattern, at)) {};
             const braced = at.* < self.pattern.len and self.pattern[at.*] == '{';
-            const value = try hex(self.pattern, at, escape_byte);
+            const value = try hex(self.pattern, at, escape_byte, self.state.extended);
             if (!self.state.unicode and escape_byte == 'x' and !braced) return self.byteLiteral(@intCast(value));
             if (!self.state.unicode) {
-                var encoded: [4]u8 = undefined;
-                const length = try std.unicode.utf8Encode(value, &encoded);
-                for (encoded[0..length]) |byte| try self.byteLiteral(byte);
+                try self.byteScalar(value);
             } else {
                 var buffer: [16]u8 = undefined;
                 try self.append(try std.fmt.bufPrint(&buffer, "\\x{{{x}}}", .{value}));
@@ -334,20 +408,40 @@ const Lowerer = struct {
                 self.byte_mode = true;
                 try self.append(if (escape_byte == 'b') "(?aW:\\b)" else "(?aW:\\B)");
             } else {
-                // Unicode boundaries must not split a valid UTF-8 scalar.
-                // A boundary may sit beside invalid bytes when its other
-                // side is a word rune; a non-boundary requires valid sides.
-                if (escape_byte == 'b') try self.append("(?:(?<=[\\s\\S])|(?=[\\s\\S])|\\A|\\z)\\b") else try self.append("(?:(?<=[\\s\\S])|\\A)(?:(?=[\\s\\S])|\\z)\\B");
+                // Native Unicode b uses Rust's bounded reverse decoder,
+                // including its boundary beside malformed continuation bytes.
+                // B instead requires decoded neighbours on both sides.
+                if (escape_byte == 'b') try self.append("\\b") else try self.append(scalar_before ++ scalar_after ++ "\\B");
             }
             return;
         }
         if (escape_byte == 'p' or escape_byte == 'P') {
             if (!self.state.unicode) return error.UnsupportedRegexFeature;
-            if (at.* < self.pattern.len and self.pattern[at.*] == '{') at.* = (std.mem.indexOfScalarPos(u8, self.pattern, at.* + 1, '}') orelse return error.InvalidRegex) + 1 else if (at.* < self.pattern.len) at.* += 1;
-            try self.append(self.pattern[begin..at.*]);
+            if (self.state.extended) while (at.* < self.pattern.len and try skipExtended(self.pattern, at)) {};
+            if (at.* < self.pattern.len and self.pattern[at.*] == '{') {
+                const property = at.*;
+                at.* += 1;
+                while (at.* < self.pattern.len) {
+                    if (self.state.extended and try skipExtended(self.pattern, at)) continue;
+                    if (self.pattern[at.*] == '}') break;
+                    at.* += 1;
+                }
+                if (at.* == self.pattern.len) return error.InvalidRegex;
+                at.* += 1;
+                try self.append(self.pattern[begin..][0..2]);
+                if (self.state.extended) try self.normalizeExtended(&self.out, self.pattern[property..at.*]) else try self.append(self.pattern[property..at.*]);
+            } else {
+                if (at.* == self.pattern.len) return error.InvalidRegex;
+                try self.append(self.pattern[begin..][0..2]);
+                try self.append(self.pattern[at.*..][0..1]);
+                at.* += 1;
+            }
             return;
         }
-        if (std.mem.indexOfScalar(u8, "KgkNRX", escape_byte) != null) return error.UnsupportedRegexFeature;
+        // Text assertions are independent of Unicode mode. Treating these
+        // letters as byte literals rejected valid mixed/byte expressions.
+        if (escape_byte == 'A' or escape_byte == 'z') return self.append(self.pattern[begin..at.*]);
+        if (std.ascii.isDigit(escape_byte) or std.mem.indexOfScalar(u8, "CKgkNRX", escape_byte) != null) return error.UnsupportedRegexFeature;
         if (!self.state.unicode) {
             const value: u8 = switch (escape_byte) {
                 'n' => '\n',
@@ -356,10 +450,6 @@ const Lowerer = struct {
                 'v' => 11,
                 'f' => 12,
                 'a' => 7,
-                'C' => {
-                    try self.byteSet(@splat(true));
-                    return;
-                },
                 else => if (std.ascii.isAlphanumeric(escape_byte)) return error.UnsupportedRegexFeature else escape_byte,
             };
             try self.byteLiteral(value);
@@ -370,6 +460,15 @@ const Lowerer = struct {
         var allowed: [256]bool = @splat(false);
         allowed[byte] = true;
         try self.byteSet(allowed);
+    }
+    fn byteScalar(self: *Lowerer, value: u21) !void {
+        var encoded: [4]u8 = undefined;
+        const length = try std.unicode.utf8Encode(value, &encoded);
+        // One Rust scalar remains one atom even when its UTF-8 bytes use
+        // several VM instructions. Quantifiers apply to the complete scalar.
+        if (length > 1) try self.append("(?:");
+        for (encoded[0..length]) |byte| try self.byteLiteral(byte);
+        if (length > 1) try self.append(")");
     }
     fn byteSet(self: *Lowerer, initial: [256]bool) !void {
         var allowed = initial;
@@ -441,6 +540,23 @@ const Lowerer = struct {
     fn unicodeClass(self: *Lowerer, text: []const u8) !void {
         var at: usize = 0;
         while (at < text.len) {
+            // Rust POSIX classes are ASCII even in a Unicode expression.
+            // regexz's UCP option also expands POSIX classes, so materialize
+            // their ASCII ranges before handing the class algebra to it.
+            // Only a nested [:name:] is POSIX; [:alpha:] on its own is an
+            // ordinary class containing colons and the name's letters.
+            if (at != 0 and std.mem.startsWith(u8, text[at..], "[:")) {
+                const end = std.mem.indexOfPos(u8, text, at + 2, ":]") orelse return error.InvalidRegex;
+                var name = text[at + 2 .. end];
+                const negated = name.len != 0 and name[0] == '^';
+                if (negated) name = name[1..];
+                const contents = posixContents(name) orelse return error.InvalidRegex;
+                try self.append(if (negated) "[^" else "[");
+                try self.append(contents);
+                try self.append("]");
+                at = end + 2;
+                continue;
+            }
             if (text[at] == '\\' and at + 1 < text.len) {
                 const escape_byte = text[at + 1];
                 if (escape_byte == 'w' or escape_byte == 'W') {
@@ -450,7 +566,7 @@ const Lowerer = struct {
                 }
                 if (escape_byte == 'u' or escape_byte == 'U' or escape_byte == 'x') {
                     at += 2;
-                    const value = try hex(text, &at, escape_byte);
+                    const value = try hex(text, &at, escape_byte, false);
                     var buffer: [16]u8 = undefined;
                     try self.append(try std.fmt.bufPrint(&buffer, "\\x{{{x}}}", .{value}));
                     continue;
@@ -473,6 +589,11 @@ const Lowerer = struct {
         var at: usize = 0;
         var normalized: std.ArrayList(u8) = .empty;
         defer normalized.deinit(self.allocator);
+        // Fold each class operand before negation and set algebra. Folding
+        // the final complement would put an excluded lowercase letter back
+        // when its uppercase counterpart was present. regexz's r flag keeps
+        // this byte-class fold ASCII, as required by Rust's disabled u mode.
+        if (self.state.insensitive) try normalized.appendSlice(self.allocator, "(?ir:");
         while (at < text.len) {
             if (text[at] >= 128) return error.InvalidRegex;
             if (text[at] == '\\' and at + 1 < text.len) {
@@ -482,7 +603,7 @@ const Lowerer = struct {
                     const begin = at;
                     at += 2;
                     const braced = at < text.len and text[at] == '{';
-                    const value = try hex(text, &at, escape_byte);
+                    const value = try hex(text, &at, escape_byte, false);
                     if (value > 255 or ((escape_byte != 'x' or braced) and value >= 128)) return error.InvalidRegex;
                     _ = begin;
                     var buffer: [16]u8 = undefined;
@@ -496,6 +617,7 @@ const Lowerer = struct {
             try normalized.append(self.allocator, text[at]);
             at += 1;
         }
+        if (self.state.insensitive) try normalized.append(self.allocator, ')');
         var regex = try regexz.Regex.init(self.allocator, normalized.items, .{});
         defer regex.deinit();
         var allowed: [256]bool = @splat(false);
@@ -521,6 +643,27 @@ const Lowerer = struct {
     }
 };
 
+fn posixContents(name: []const u8) ?[]const u8 {
+    const Entry = struct { name: []const u8, contents: []const u8 };
+    for ([_]Entry{
+        .{ .name = "alnum", .contents = "0-9A-Za-z" },
+        .{ .name = "alpha", .contents = "A-Za-z" },
+        .{ .name = "ascii", .contents = "\\x{0}-\\x{7f}" },
+        .{ .name = "blank", .contents = "\\x{9}\\x{20}" },
+        .{ .name = "cntrl", .contents = "\\x{0}-\\x{1f}\\x{7f}" },
+        .{ .name = "digit", .contents = "0-9" },
+        .{ .name = "graph", .contents = "\\x{21}-\\x{7e}" },
+        .{ .name = "lower", .contents = "a-z" },
+        .{ .name = "print", .contents = "\\x{20}-\\x{7e}" },
+        .{ .name = "punct", .contents = "\\x{21}-\\x{2f}\\x{3a}-\\x{40}\\x{5b}-\\x{60}\\x{7b}-\\x{7e}" },
+        .{ .name = "space", .contents = "\\x{9}-\\x{d}\\x{20}" },
+        .{ .name = "upper", .contents = "A-Z" },
+        .{ .name = "word", .contents = "0-9A-Z_a-z" },
+        .{ .name = "xdigit", .contents = "0-9A-Fa-f" },
+    }) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.contents;
+    return null;
+}
+
 fn scalar(text: []const u8, at: *usize) !u21 {
     const length = std.unicode.utf8ByteSequenceLength(text[at.*]) catch return error.InvalidRegex;
     if (length > text.len - at.*) return error.InvalidRegex;
@@ -528,33 +671,84 @@ fn scalar(text: []const u8, at: *usize) !u21 {
     at.* += length;
     return value;
 }
-fn hex(text: []const u8, at: *usize, escape_byte: u8) !u21 {
+fn hex(text: []const u8, at: *usize, escape_byte: u8, extended: bool) !u21 {
     const braced = at.* < text.len and text[at.*] == '{';
     if (braced) at.* += 1;
-    const begin = at.*;
     const width: usize = if (escape_byte == 'x') 2 else if (escape_byte == 'u') 4 else 8;
-    while (at.* < text.len and (if (braced) text[at.*] != '}' else at.* - begin < width)) at.* += 1;
-    if (braced) {
-        if (at.* == text.len) return error.InvalidRegex;
-    } else if (at.* - begin != width) return error.InvalidRegex;
-    const value = std.fmt.parseInt(u21, text[begin..at.*], 16) catch return error.InvalidRegex;
+    var digits: usize = 0;
+    var value: u21 = 0;
+    while (at.* < text.len and (braced or digits < width)) {
+        if (extended and try skipExtended(text, at)) continue;
+        if (braced and text[at.*] == '}') break;
+        const digit: u8 = switch (text[at.*]) {
+            '0'...'9' => text[at.*] - '0',
+            'a'...'f' => text[at.*] - 'a' + 10,
+            'A'...'F' => text[at.*] - 'A' + 10,
+            else => return error.InvalidRegex,
+        };
+        const next = @as(u32, value) * 16 + digit;
+        if (next > 0x10ffff) return error.InvalidRegex;
+        value = @intCast(next);
+        at.* += 1;
+        digits += 1;
+    }
+    if (digits == 0 or (braced and at.* == text.len) or (!braced and digits != width)) return error.InvalidRegex;
     if (!std.unicode.utf8ValidCodepoint(value)) return error.InvalidRegex;
     if (braced) at.* += 1;
     return value;
 }
-fn classEnd(text: []const u8, begin: usize) !usize {
+/// Rust x uses Unicode White_Space and removes # comments even in classes.
+/// Escapes are handled by the caller before reaching this helper.
+fn skipExtended(text: []const u8, at: *usize) !bool {
+    if (text[at.*] == '#') {
+        at.* = std.mem.indexOfScalarPos(u8, text, at.*, '\n') orelse text.len;
+        return true;
+    }
+    var end = at.*;
+    const value = try scalar(text, &end);
+    const whitespace = switch (value) {
+        9...13, 0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
+        else => false,
+    };
+    if (whitespace) at.* = end;
+    return whitespace;
+}
+
+fn classEnd(text: []const u8, begin: usize, extended: bool) !usize {
     var depth: usize = 1;
+    // Leading ] is literal, including after a class's initial ^. Keep this
+    // state per nested class, after ignoring x whitespace/comments.
+    var beginnings: [64]u2 = @splat(0);
     var at = begin + 1;
-    while (at < text.len) : (at += 1) {
+    while (at < text.len) {
         if (text[at] == '\\') {
+            beginnings[depth - 1] = 2;
+            at += 1;
+            if (at == text.len) return error.InvalidRegex;
+            _ = try scalar(text, &at);
+            continue;
+        }
+        if (extended and try skipExtended(text, &at)) continue;
+        if (text[at] == '^' and beginnings[depth - 1] == 0) {
+            beginnings[depth - 1] = 1;
             at += 1;
             continue;
         }
-        if (text[at] == '[') depth += 1;
         if (text[at] == ']') {
-            depth -= 1;
-            if (depth == 0) return at + 1;
+            if (beginnings[depth - 1] < 2) {
+                beginnings[depth - 1] = 2;
+            } else {
+                depth -= 1;
+                if (depth == 0) return at + 1;
+            }
         }
+        beginnings[depth - 1] = 2;
+        if (text[at] == '[') {
+            if (depth == beginnings.len) return error.RegexLimitExceeded;
+            beginnings[depth] = 0;
+            depth += 1;
+        }
+        at += 1;
     }
     return error.InvalidRegex;
 }

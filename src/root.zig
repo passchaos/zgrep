@@ -16,6 +16,7 @@ pub const SearchWorkspace = searcher.Workspace;
 pub const Sink = searcher.Sink;
 pub const Event = searcher.Event;
 pub const GroupRange = searcher.GroupRange;
+pub const MatchContext = searcher.MatchContext;
 pub const CancellationToken = searcher.CancellationToken;
 pub const Stats = searcher.Stats;
 pub const glob = @import("glob.zig");

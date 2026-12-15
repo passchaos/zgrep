@@ -87,11 +87,12 @@ pub const Printer = struct {
                 try self.multilineOnlyMatching(event);
                 return true;
             }
-            var iterator = Iterator.init(self.matcher, event.bytes, self.options.search.terminator, self.options.search.crlf, terminated(event.bytes, self.options.search.terminator));
+            var iterator = Iterator.initEvent(self.matcher, event, self.options.search.terminator, self.options.search.crlf);
             var printed = false;
             while (try iterator.next()) |match| {
-                try self.prefix(event, separator, match.span.start);
-                try self.writer.writeAll(event.bytes[match.span.start..match.span.end]);
+                const span = iterator.localSpan(match.span);
+                try self.prefix(event, separator, span.start);
+                try self.writer.writeAll(event.bytes[span.start..span.end]);
                 try self.lineTerminator();
                 printed = true;
             }
@@ -103,8 +104,8 @@ pub const Printer = struct {
         }
         var report = event;
         if (self.options.column and event.kind == .match and !self.options.search.invert) {
-            var iterator = Iterator.init(self.matcher, event.bytes, self.options.search.terminator, self.options.search.crlf, terminated(event.bytes, self.options.search.terminator));
-            report.span = if (try iterator.next()) |match| match.span else null;
+            var iterator = Iterator.initEvent(self.matcher, event, self.options.search.terminator, self.options.search.crlf);
+            report.span = if (try iterator.next()) |match| iterator.localSpan(match.span) else null;
             if (self.multiLine() and event.group != null) {
                 const group = event.group.?;
                 var full = Iterator.initRange(self.matcher, self.input, @intCast(group.start), @intCast(group.end), false);
@@ -169,18 +170,21 @@ pub const Printer = struct {
             for (self.input[@intCast(group.start)..line_start]) |byte| {
                 if (byte == self.options.search.terminator) number += 1;
             }
+            // Rediscovery may consume past the sink's source group. The
+            // reference prints only the portions of that match in the group.
+            const match_end = @min(span.end, @as(usize, @intCast(group.end)));
             var offset = span.start;
-            while (offset < span.end) {
-                const term = std.mem.indexOfScalarPos(u8, self.input[0..span.end], offset, self.options.search.terminator);
-                var end = if (term) |i| i else span.end;
-                if (self.options.search.crlf and end > offset and self.input[end - 1] == '\r') end -= 1;
+            while (offset < match_end) {
+                const term = std.mem.indexOfScalarPos(u8, self.input[0..match_end], offset, self.options.search.terminator);
+                var end = if (term) |i| i else match_end;
+                if (term != null and self.options.search.crlf and end > offset and self.input[end - 1] == '\r') end -= 1;
                 const column = span.start - @as(usize, @intCast(group.start));
                 if (end > offset) {
                     try self.prefix(.{ .kind = .match, .line_number = number, .byte_offset = group.start, .span = .{ .start = column, .end = column } }, ':', column);
                     try self.writer.writeAll(self.input[offset..end]);
                     try self.lineTerminator();
                 }
-                offset = if (term) |i| i + 1 else span.end;
+                offset = if (term) |i| i + 1 else match_end;
                 number += 1;
             }
         }
@@ -200,7 +204,7 @@ pub const Printer = struct {
             var iterator = Iterator.initRange(self.matcher, self.input, @intCast(group.start), @intCast(group.end), false);
             while (try iterator.next()) |_| self.matches += 1;
         } else {
-            var iterator = Iterator.init(self.matcher, event.bytes, self.options.search.terminator, self.options.search.crlf, terminated(event.bytes, self.options.search.terminator));
+            var iterator = Iterator.initEvent(self.matcher, event, self.options.search.terminator, self.options.search.crlf);
             while (try iterator.next()) |_| self.matches += 1;
         }
     }
@@ -213,7 +217,7 @@ pub const Printer = struct {
             self.last_replacement_group = group;
             report.byte_offset = group.start;
             break :blk try replacer.renderRange(self.matcher, self.input, @intCast(group.start), @intCast(group.end), false);
-        } else try replacer.renderLine(self.matcher, event.bytes, terminated(event.bytes, self.options.search.terminator));
+        } else try replacer.renderEvent(self.matcher, event);
         // Single-line printing keeps replacement LF bytes inside the same
         // source-line prelude. Only a true multiline strategy splits them.
         if (!self.multiLine() or event.kind == .context) {
@@ -243,17 +247,22 @@ pub const Printer = struct {
                 var offset = span.start;
                 while (true) {
                     const term = std.mem.indexOfScalarPos(u8, view.bytes[0..span.end], offset, self.options.search.terminator);
-                    const end = term orelse span.end;
+                    var end = term orelse span.end;
+                    if (term != null and self.options.search.crlf and end > offset and view.bytes[end - 1] == '\r') end -= 1;
                     const column = span.start;
                     var part = report;
                     part.line_number = number;
                     part.byte_offset = report.byte_offset;
                     part.span = .{ .start = column, .end = column };
-                    try self.prefix(part, separator, column);
-                    try self.writer.writeAll(view.bytes[offset..end]);
-                    try self.lineTerminator();
-                    if (term == null or end + 1 >= span.end) break;
-                    offset = end + 1;
+                    // The reference steps over the transformed source lines
+                    // and prints only nonempty intersections with a match.
+                    if (end > offset) {
+                        try self.prefix(part, separator, column);
+                        try self.writer.writeAll(view.bytes[offset..end]);
+                        try self.lineTerminator();
+                    }
+                    if (term == null or term.? + 1 >= span.end) break;
+                    offset = term.? + 1;
                     number += 1;
                 }
             }
@@ -341,6 +350,28 @@ test "standard true multiline replacement shares group prelude and skips empty r
     only.only_matching = true;
     try expectPrinted("head\naaa\nbbb\ntail\n", &.{"aaa\\nbbb"}, .{ .multiline = true }, only, "X\nY", "2:1:5:X\n3:1:5:Y\n");
     try expectPrinted("head\naaa\nbbb\ntail\n", &.{"aaa\\nbbb"}, .{ .multiline = true }, only, "", "");
+    try expectPrinted("head\naaa\nbbb\ntail\n", &.{"aaa\\nbbb"}, .{ .multiline = true }, only, "X\n\nY", "2:1:5:X\n4:1:5:Y\n");
+}
+
+test "standard multiline replacement skips empty lines inside expanded match ranges" {
+    const input = "ab\nfoo\nab\n\n\n\xff\n\n";
+    const options = Options{ .search = .{ .multiline = true }, .only_matching = true, .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted(input, &.{ "(?u:(?-u:(?:.|_)))", "^(?:(?:[^a-z]|\\W))*" }, .{ .multiline = true }, options, "[$0][$1][$2][$3]", "1:1:0:[a][][][]\n1:10:9:[b][][][]\n2:20:19:[f][][][]\n2:29:28:[o][][][]\n2:38:37:[o][][][]\n3:48:47:[a][][][]\n3:57:56:[b][][][]\n4:67:66:[\n6:67:66:][][][]\n6:77:76:[\xff][][][]\n7:87:86:[\n8:87:86:][][][]\n");
+}
+
+test "standard multiline replacement columns retain expanded offsets across anchored source groups" {
+    const options = Options{ .search = .{ .multiline = true }, .only_matching = true, .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted("a\n!\nb\n", &.{ "(?-u:.$(?:-2|a))", "(((?:[[:alpha:]])*?))" }, .{ .multiline = true, .word = true }, options, "[$0][$1][$2][$3]", "1:1:0:[a][a][a][]\n2:13:12:[][][][]\n2:22:21:[][][][]\n3:31:30:[b][b][b][]\n");
+}
+
+test "standard multiline anchored alternatives suppress only-matching empty spans" {
+    const options = Options{ .search = .{ .multiline = true }, .only_matching = true, .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted("!\n!\n", &.{ "(?-u:\\A[A-Z0-9_]\\z)", "(?:\\b(?i-u:\\x61)){0,2}" }, .{ .multiline = true, .word = true }, options, null, "");
+}
+
+test "standard multiline whole-line replacement preserves expanded group offsets" {
+    const options = Options{ .search = .{ .multiline = true }, .only_matching = true, .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted("foo\nfoo\n", &.{"foo"}, .{ .whole_line = true, .multiline = true }, options, "[$0]", "1:1:0:[foo]\n2:7:6:[foo]\n");
 }
 
 test "standard physical EOF fallback omits unavailable column and multiline empty spans" {
@@ -351,6 +382,19 @@ test "standard physical EOF fallback omits unavailable column and multiline empt
     multi.search.multiline = true;
     try expectPrinted("ab\n", &.{"$"}, .{ .multiline = true }, multi, null, "");
     try expectPrinted("ab", &.{"$"}, .{ .multiline = true }, multi, null, "1:0:ab\n");
+}
+
+test "standard event matching preserves anchors and falls back without an unavailable column" {
+    const options = Options{ .only_matching = true, .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted("a\nb\n", &.{"\\A[a-z]"}, .{}, options, null, "1:1:0:a\n2:2:b\n");
+    try expectPrinted("a\nb\n", &.{"\\A[a-z]"}, .{}, options, "X", "1:1:0:X\n2:2:b\n");
+    try expectPrinted("foo\nbar\nbaz", &.{"\\A|\\z"}, .{}, options, null, "1:1:0:\n1:4:3:\n2:4:7:\n3:8:baz\n");
+}
+
+test "standard multiline only-matching bounds rediscovered nullable matches to the source group" {
+    const input = "head\nfoo\nbar\n\u{e000}foo\nbar\ntail\nfoo\nbar";
+    const options = Options{ .search = .{ .multiline = true }, .only_matching = true, .line_number = true, .byte_offset = true, .column = true };
+    try expectPrinted(input, &.{"(?-u:foo\\nbar)?"}, .{ .multiline = true, .word = true }, options, null, "2:1:5:foo\n3:1:5:bar\n4:12:16:foo\n7:1:29:foo\n8:1:29:bar\n");
 }
 
 test "standard binary conversion counts its selected match before suppressing source output" {

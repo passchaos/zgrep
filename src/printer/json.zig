@@ -19,7 +19,7 @@ pub const Options = struct {
     terminator: u8 = '\n',
     crlf: bool = false,
     multiline: bool = false,
-    /// Borrowed decoded input for normal multiline groups/look-around. The
+    /// Borrowed decoded input for normal multiline groups/assertions. The
     /// caller keeps it alive throughout this printer's search.
     full_input: []const u8 = &.{},
     replacement: ?*Replacement = null,
@@ -129,8 +129,9 @@ pub const Json = struct {
             }
             iterator = Iterator.initRange(self.options.matcher, haystack, range_start, range_end, false);
         } else {
-            const terminated = bytes.len != 0 and bytes[bytes.len - 1] == self.options.terminator;
-            iterator = Iterator.init(self.options.matcher, bytes, self.options.terminator, self.options.crlf, terminated);
+            iterator = Iterator.initEvent(self.options.matcher, event, self.options.terminator, self.options.crlf);
+            haystack = iterator.input;
+            range_start = iterator.source_start;
         }
 
         self.originals.clearRetainingCapacity();
@@ -360,6 +361,51 @@ test "JSON basic reference fixture prints 455 bytes before end and aggregates st
     try std.testing.expectEqualStrings("0.002000s", data.get("elapsed_total").?.object.get("human").?.string);
 }
 
+test "JSON event matching preserves prefix anchors and emits unmatched selected lines" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"\\A[a-z]"}, .{});
+    defer matcher.deinit();
+    const input = "a\nb\n";
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var json = Json.init(std.testing.allocator, &output.writer, null, .{ .matcher = &matcher });
+    defer json.deinit();
+    _ = try Json.emit(&json, .{ .kind = .match, .bytes = input[0..2], .line_number = 1, .matching = .{ .buffer = input, .start = 0 } });
+    _ = try Json.emit(&json, .{ .kind = .match, .bytes = input[2..], .line_number = 2, .byte_offset = 2, .matching = .{ .buffer = input, .start = 2 } });
+    var first = try parsedRecord(output.written(), 1);
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 1), first.value.object.get("data").?.object.get("submatches").?.array.items.len);
+    var second = try parsedRecord(output.written(), 2);
+    defer second.deinit();
+    const second_data = second.value.object.get("data").?.object;
+    try std.testing.expectEqualStrings("b\n", second_data.get("lines").?.object.get("text").?.string);
+    try std.testing.expectEqual(@as(i64, 2), second_data.get("absolute_offset").?.integer);
+    try std.testing.expectEqual(@as(usize, 0), second_data.get("submatches").?.array.items.len);
+    try std.testing.expectEqual(@as(u64, 2), json.stats.matched_lines);
+    try std.testing.expectEqual(@as(u64, 1), json.stats.matches);
+}
+
+test "JSON event replacement keeps prefix capture offsets and local wire spans" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"\\A|(bar)$"}, .{});
+    defer matcher.deinit();
+    const input = "foo\nbar\nfollowing\n";
+    var replacement = try Replacement.init(std.testing.allocator, "<$1>");
+    defer replacement.deinit();
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var json = Json.init(std.testing.allocator, &output.writer, null, .{ .matcher = &matcher, .replacement = &replacement });
+    defer json.deinit();
+    _ = try Json.emit(&json, .{ .kind = .match, .bytes = input[4..8], .line_number = 2, .byte_offset = 4, .matching = .{ .buffer = input, .start = 4 } });
+    var record = try parsedRecord(output.written(), 1);
+    defer record.deinit();
+    const submatches = record.value.object.get("data").?.object.get("submatches").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), submatches.len);
+    const submatch = submatches[0].object;
+    try std.testing.expectEqualStrings("bar", submatch.get("match").?.object.get("text").?.string);
+    try std.testing.expectEqualStrings("<bar>", submatch.get("replacement").?.object.get("text").?.string);
+    try std.testing.expectEqual(@as(i64, 0), submatch.get("start").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), submatch.get("end").?.integer);
+}
+
 test "JSON inverted contexts contain original matches without adding to selected matches" {
     var matcher = try Matcher.init(std.testing.allocator, &.{"alpha"}, .{});
     defer matcher.deinit();
@@ -549,15 +595,19 @@ test "JSON printer counts matching events inside after-context independently of 
     }
 }
 
-test "JSON multiline captures retain lookahead outside the reported group" {
-    var matcher = try Matcher.init(std.testing.allocator, &.{"alpha(?=\nsuffix)"}, .{ .multiline = true });
+test "JSON multiline captures retain full input and absolute anchors outside the reported group" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"(?m)^(alpha)$"}, .{ .multiline = true });
     defer matcher.deinit();
-    const input = "alpha\nsuffix\n";
+    const input = "head\nalpha\nsuffix\n";
+    const capture = (try matcher.findCaptures(input, 5)).?;
+    try std.testing.expectEqualStrings(input, capture.input);
+    try std.testing.expectEqual(Span{ .start = 5, .end = 10 }, capture.span);
+    try std.testing.expectEqualStrings("alpha", capture.group(1).?);
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
     var json = Json.init(std.testing.allocator, &output.writer, null, .{ .matcher = &matcher, .multiline = true, .full_input = input });
     defer json.deinit();
-    _ = try Json.emit(&json, .{ .kind = .match, .bytes = input[0..6], .line_number = 1, .group = .{ .start = 0, .end = 6 } });
+    _ = try Json.emit(&json, .{ .kind = .match, .bytes = input[5..11], .line_number = 2, .byte_offset = 5, .group = .{ .start = 5, .end = 11 } });
     try json.finish(.{ .matched_lines = 1, .bytes_searched = input.len }, 0);
     var record = try parsedRecord(output.written(), 1);
     defer record.deinit();
@@ -565,7 +615,9 @@ test "JSON multiline captures retain lookahead outside the reported group" {
     try std.testing.expectEqualStrings("alpha\n", data.get("lines").?.object.get("text").?.string);
     const submatch = data.get("submatches").?.array.items[0].object;
     try std.testing.expectEqualStrings("alpha", submatch.get("match").?.object.get("text").?.string);
+    try std.testing.expectEqual(@as(i64, 0), submatch.get("start").?.integer);
     try std.testing.expectEqual(@as(i64, 5), submatch.get("end").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), data.get("absolute_offset").?.integer);
 }
 
 test "JSON after-context keeps the searcher's authoritative finish byte count" {
