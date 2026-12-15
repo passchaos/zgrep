@@ -611,7 +611,7 @@ pub const Matcher = struct {
         errdefer self.allocator.free(needles);
         for (self.entries, needles) |entry, *needle| needle.* = entry.literal.needle;
         const set = try self.allocator.create(LiteralSet);
-        set.* = LiteralSet.initOwned(self.allocator, needles, insensitive);
+        set.* = try LiteralSet.initOwned(self.allocator, needles, insensitive);
         return set;
     }
 
@@ -667,7 +667,7 @@ pub const Matcher = struct {
                 .regular => |regular| regular.scan_literal.?.needle,
             };
             const result = try self.allocator.create(LiteralSet);
-            result.* = LiteralSet.initOwned(self.allocator, needles, false);
+            result.* = try LiteralSet.initOwned(self.allocator, needles, false);
             self.scan_set_entry_aligned = true;
             const first_byte_mode = if (self.entries[0] == .regular) self.entries[0].regular.allows_byte_matches else false;
             var uniform = true;
@@ -753,9 +753,10 @@ pub const Matcher = struct {
         if (self.entries.len == 1 and self.entries[0] == .regular) {
             if (self.entries[0].regular.scan_alternatives) |set| return .{ .matcher = self, .input = input, .regular_set = set };
         }
-        // One literal cannot repeatedly rescan a missing competitor. Its
-        // line-local count calls should stop at the current line boundary.
-        if (self.literal_set == null or self.entries.len == 1 or self.entries.len > 16) return null;
+        // Two patterns benefit from remembering a permanently absent
+        // competitor. Larger sets use the joint LiteralSet scan, because
+        // per-entry cursors rescan every pattern's suffix.
+        if (self.literal_set == null or self.entries.len == 1 or self.entries.len > 2) return null;
         return .{ .matcher = self, .input = input };
     }
 
@@ -827,7 +828,7 @@ pub const Matcher = struct {
         errdefer if (alternatives) |owned| owned.deinit(self.allocator);
         const scan_alternatives = if (alternatives) |owned| blk: {
             const set = try self.allocator.create(LiteralSet);
-            set.* = LiteralSet.initOwned(self.allocator, owned.items, false);
+            set.* = try LiteralSet.initOwned(self.allocator, owned.items, false);
             break :blk set;
         } else null;
         errdefer if (scan_alternatives) |set| self.allocator.destroy(set);
@@ -944,13 +945,16 @@ test "compiled literal alternation scans preserve captures and clean up every al
     try std.testing.expectEqualStrings("bb", capture.group(2).?);
 }
 
-test "literal cursors retain future positions within one input and reset on rewind" {
-    var matcher = try Matcher.init(std.testing.allocator, &.{ "missing", "needle", "token" }, .{});
+test "literal cursors cache a two-pattern competitor while larger sets use the joint scan" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{ "missing", "needle" }, .{});
     defer matcher.deinit();
     const input = "token\nneedle token\n";
     var cursor = matcher.literalCursor(input).?;
     for ([_]usize{ 0, 5, 6, 12, 13, 18, 19, 0, 6 }) |from|
-        try std.testing.expectEqual(try matcher.find(input, from), try cursor.next(from));
+        try std.testing.expectEqualDeep(try matcher.find(input, from), try cursor.next(from));
+    var larger = try Matcher.init(std.testing.allocator, &.{ "missing", "needle", "token" }, .{});
+    defer larger.deinit();
+    try std.testing.expect(larger.literalCursor(input) == null);
     var regular = try Matcher.init(std.testing.allocator, &.{"猫|café"}, .{});
     defer regular.deinit();
     const unicode_input = "猫 café\nnone\n猫\n";

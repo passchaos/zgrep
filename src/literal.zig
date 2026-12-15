@@ -207,6 +207,12 @@ pub const Literal = struct {
         return true;
     }
 
+    fn lower16(bytes: @Vector(16, u8)) @Vector(16, u8) {
+        const Vec = @Vector(16, u8);
+        const uppercase = (bytes >= @as(Vec, @splat('A'))) & (bytes <= @as(Vec, @splat('Z')));
+        return @select(u8, uppercase, bytes | @as(Vec, @splat(0x20)), bytes);
+    }
+
     fn lower(bytes: @Vector(32, u8)) @Vector(32, u8) {
         const Vec = @Vector(32, u8);
         const uppercase = (bytes >= @as(Vec, @splat('A'))) & (bytes <= @as(Vec, @splat('Z')));
@@ -217,6 +223,130 @@ pub const Literal = struct {
 /// One candidate scan for all literal patterns. Descriptors are owned, while
 /// their bytes remain borrowed from the owning matcher's Literal entries.
 /// ASCII-insensitive descriptors must already be folded, as Literal.init does.
+/// Byte trie for many literal patterns. A candidate start walks shared
+/// prefixes once; terminals record the lowest pattern index ending there.
+const Trie = struct {
+    nodes: []Node,
+    edges: []Edge,
+
+    const Node = struct { start: u32, count: u16, terminal: u32 = std.math.maxInt(u32) };
+    const Edge = struct { byte: u8, next: u32 };
+
+    fn edgeLess(_: void, a: Edge, b: Edge) bool {
+        return a.byte < b.byte;
+    }
+
+    fn build(allocator: std.mem.Allocator, needles: []const []const u8, insensitive: bool) !?Trie {
+        var map: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer map.deinit(allocator);
+        var terminals: std.ArrayListUnmanaged(u32) = .empty;
+        defer terminals.deinit(allocator);
+        try terminals.append(allocator, std.math.maxInt(u32));
+        var next: u32 = 1;
+        for (needles, 0..) |needle, index| {
+            if (needle.len == 0) return null;
+            var node: u32 = 0;
+            for (needle) |raw| {
+                const byte = if (insensitive) std.ascii.toLower(raw) else raw;
+                const key = (@as(u64, node) << 8) | byte;
+                if (map.get(key)) |existing| {
+                    node = existing;
+                    continue;
+                }
+                const created = next;
+                next += 1;
+                try terminals.append(allocator, std.math.maxInt(u32));
+                try map.put(allocator, key, created);
+                node = created;
+            }
+            if (index < terminals.items[node]) terminals.items[node] = @intCast(index);
+        }
+        const nodes = try allocator.alloc(Node, next);
+        errdefer allocator.free(nodes);
+        @memset(nodes, .{ .start = 0, .count = 0, .terminal = std.math.maxInt(u32) });
+        for (terminals.items, 0..) |terminal, index| nodes[index].terminal = terminal;
+        const edges = try allocator.alloc(Edge, map.count());
+        errdefer allocator.free(edges);
+        var entries = map.iterator();
+        while (entries.next()) |entry| {
+            const from: usize = @intCast(entry.key_ptr.* >> 8);
+            nodes[from].count += 1;
+        }
+        var offset: u32 = 0;
+        for (nodes) |*node| {
+            node.start = offset;
+            offset += node.count;
+        }
+        const write = try allocator.alloc(u32, next);
+        defer allocator.free(write);
+        for (nodes, 0..) |node, index| write[index] = node.start;
+        entries = map.iterator();
+        while (entries.next()) |entry| {
+            const from: usize = @intCast(entry.key_ptr.* >> 8);
+            edges[write[from]] = .{ .byte = @intCast(entry.key_ptr.* & 0xff), .next = entry.value_ptr.* };
+            write[from] += 1;
+        }
+        for (nodes) |node| std.mem.sort(Edge, edges[node.start..][0..node.count], {}, edgeLess);
+        return .{ .nodes = nodes, .edges = edges };
+    }
+
+    fn deinit(self: *Trie, allocator: std.mem.Allocator) void {
+        allocator.free(self.nodes);
+        allocator.free(self.edges);
+        self.* = undefined;
+    }
+
+    fn child(self: *const Trie, node: u32, byte: u8) ?u32 {
+        const entry = self.nodes[node];
+        const slice = self.edges[entry.start..][0..entry.count];
+        if (entry.count <= 8) {
+            for (slice) |edge| if (edge.byte == byte) return edge.next;
+            return null;
+        }
+        var low: usize = 0;
+        var high = slice.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (slice[middle].byte < byte) low = middle + 1 else high = middle;
+        }
+        if (low < slice.len and slice[low].byte == byte) return slice[low].next;
+        return null;
+    }
+
+    /// Collect terminal pattern indices reachable from `at`. Returns null
+    /// when more than `out.len` terminals exist at this start; the caller then
+    /// uses the ordered linear scan.
+    fn matchAt(self: *const Trie, input: []const u8, at: usize, insensitive: bool, out: []u32) ?usize {
+        var node: u32 = 0;
+        var position = at;
+        var count: usize = 0;
+        while (position < input.len) {
+            const raw = input[position];
+            const byte = if (insensitive) std.ascii.toLower(raw) else raw;
+            node = self.child(node, byte) orelse break;
+            position += 1;
+            const terminal = self.nodes[node].terminal;
+            if (terminal == std.math.maxInt(u32)) continue;
+            if (count == out.len) return null;
+            out[count] = terminal;
+            count += 1;
+        }
+        return count;
+    }
+};
+
+fn lessU32(_: void, a: u32, b: u32) bool {
+    return a < b;
+}
+
+fn addPairSplat(bytes: *[16]u8, count: *u8, byte: u8) bool {
+    if (std.mem.indexOfScalar(u8, bytes[0..count.*], byte) != null) return true;
+    if (count.* == bytes.len) return false;
+    bytes[count.*] = byte;
+    count.* += 1;
+    return true;
+}
+
 pub const LiteralSet = struct {
     allocator: std.mem.Allocator,
     needles: []const []const u8,
@@ -229,6 +359,19 @@ pub const LiteralSet = struct {
     splats: [16]@Vector(32, u8) = undefined,
     count: usize = 0,
     too_many: bool = false,
+    trie: ?Trie = null,
+    /// Exact two-byte candidate masks for trie-backed sets.
+    pair_ok: bool = false,
+    pair_first_bytes: [16]u8 = undefined,
+    pair_second_bytes: [16]u8 = undefined,
+    pair_first_splats: [16]@Vector(32, u8) = undefined,
+    pair_second_splats: [16]@Vector(32, u8) = undefined,
+    pair_first_count: u8 = 0,
+    pair_second_count: u8 = 0,
+    third_ok: bool = false,
+    pair_third_bytes: [16]u8 = undefined,
+    pair_third_splats: [16]@Vector(32, u8) = undefined,
+    pair_third_count: u8 = 0,
 
     pub const Found = struct { span: Span, pattern_index: usize };
 
@@ -236,8 +379,10 @@ pub const LiteralSet = struct {
         return initOwned(allocator, try allocator.dupe([]const u8, needles), insensitive);
     }
 
-    /// Transfers ownership of descriptors; initialization needs no allocation.
-    pub fn initOwned(allocator: std.mem.Allocator, needles: []const []const u8, insensitive: bool) LiteralSet {
+    /// Transfers ownership of descriptors. Large sets build a byte trie so a
+    /// candidate position walks shared prefixes once instead of comparing
+    /// every pattern; initialization fails only on allocation failure.
+    pub fn initOwned(allocator: std.mem.Allocator, needles: []const []const u8, insensitive: bool) !LiteralSet {
         var first_set: regexz.model.FirstSet = .{};
         var self = LiteralSet{ .allocator = allocator, .needles = needles, .ascii_insensitive = insensitive, .first = undefined };
         for (needles) |needle| {
@@ -263,10 +408,52 @@ pub const LiteralSet = struct {
         }
         self.first = FirstFilter.init(first_set);
         self.multi = MultiFilter.initAny(needles);
+        if (!self.empty and needles.len >= 4) {
+            self.pair_ok = true;
+            self.third_ok = true;
+            for (needles) |needle| {
+                if (needle.len < 2) {
+                    self.pair_ok = false;
+                    self.third_ok = false;
+                    break;
+                }
+                const first = if (insensitive) std.ascii.toLower(needle[0]) else needle[0];
+                const second = if (insensitive) std.ascii.toLower(needle[1]) else needle[1];
+                if (first >= 128 or second >= 128 or
+                    !addPairSplat(&self.pair_first_bytes, &self.pair_first_count, first) or
+                    !addPairSplat(&self.pair_second_bytes, &self.pair_second_count, second))
+                {
+                    self.pair_ok = false;
+                    self.third_ok = false;
+                    break;
+                }
+                if (needle.len < 3) {
+                    self.third_ok = false;
+                    continue;
+                }
+                const third = if (insensitive) std.ascii.toLower(needle[2]) else needle[2];
+                if (third >= 128 or !addPairSplat(&self.pair_third_bytes, &self.pair_third_count, third)) self.third_ok = false;
+            }
+            if (self.pair_ok) {
+                for (self.pair_first_bytes[0..self.pair_first_count], 0..) |byte, index| self.pair_first_splats[index] = @splat(byte);
+                for (self.pair_second_bytes[0..self.pair_second_count], 0..) |byte, index| self.pair_second_splats[index] = @splat(byte);
+                if (self.third_ok) {
+                    for (self.pair_third_bytes[0..self.pair_third_count], 0..) |byte, index| self.pair_third_splats[index] = @splat(byte);
+                }
+            }
+        }
+        errdefer self.deinit();
+        try self.buildTrie();
         return self;
     }
 
+    fn buildTrie(self: *LiteralSet) !void {
+        if (self.empty or self.needles.len < 4) return;
+        self.trie = try Trie.build(self.allocator, self.needles, self.ascii_insensitive);
+    }
+
     pub fn deinit(self: *LiteralSet) void {
+        if (self.trie) |*trie| trie.deinit(self.allocator);
         self.allocator.free(self.needles);
         self.* = undefined;
     }
@@ -278,6 +465,20 @@ pub const LiteralSet = struct {
         var cursor = from;
         while (cursor <= input.len) {
             const at = if (self.empty) cursor else self.candidate(input, cursor) orelse return null;
+            if (self.trie) |*trie| {
+                var terminals: [32]u32 = undefined;
+                if (trie.matchAt(input, at, self.ascii_insensitive, &terminals)) |count| {
+                    std.mem.sort(u32, terminals[0..count], {}, lessU32);
+                    for (terminals[0..count]) |index| {
+                        const needle = self.needles[index];
+                        const span = Span{ .start = at, .end = at + needle.len };
+                        if (accept(context, span)) return .{ .span = span, .pattern_index = index };
+                    }
+                    if (at == input.len) return null;
+                    cursor = at + 1;
+                    continue;
+                }
+            }
             for (self.needles, 0..) |needle, index| {
                 if (needle.len > input.len - at) continue;
                 const bytes = input[at..][0..needle.len];
@@ -292,6 +493,7 @@ pub const LiteralSet = struct {
     }
 
     fn candidate(self: *LiteralSet, input: []const u8, from: usize) ?usize {
+        if (self.trie != null and self.pair_ok) return self.pairCandidate(input, from);
         if (self.multi) |*filter| {
             if (!self.ascii_insensitive) {
                 if (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2) and filter.pair_count <= 2)
@@ -316,6 +518,59 @@ pub const LiteralSet = struct {
         while (cursor < input.len) : (cursor += 1) {
             const byte = if (self.ascii_insensitive) std.ascii.toLower(input[cursor]) else input[cursor];
             if (self.bytes[byte]) return cursor;
+        }
+        return null;
+    }
+
+    /// Exact first-two-byte mask over 16-lane windows, followed by the trie.
+    inline fn pairWindowBits(self: *LiteralSet, input: []const u8, offset: usize) u32 {
+        const Vec = @Vector(32, u8);
+        var first: Vec = input[offset..][0..32].*;
+        var second: Vec = input[offset + 1 ..][0..32].*;
+        if (self.ascii_insensitive) {
+            first = Literal.lower(first);
+            second = Literal.lower(second);
+        }
+        var first_mask = first == self.pair_first_splats[0];
+        var index: usize = 1;
+        while (index < self.pair_first_count) : (index += 1) first_mask = first_mask | (first == self.pair_first_splats[index]);
+        var second_mask = second == self.pair_second_splats[0];
+        index = 1;
+        while (index < self.pair_second_count) : (index += 1) second_mask = second_mask | (second == self.pair_second_splats[index]);
+        var mask = first_mask & second_mask;
+        if (self.third_ok) {
+            var third: Vec = input[offset + 2 ..][0..32].*;
+            if (self.ascii_insensitive) third = Literal.lower(third);
+            var third_mask = third == self.pair_third_splats[0];
+            index = 1;
+            while (index < self.pair_third_count) : (index += 1) third_mask = third_mask | (third == self.pair_third_splats[index]);
+            mask = mask & third_mask;
+        }
+        return @bitCast(mask);
+    }
+
+    fn pairCandidate(self: *LiteralSet, input: []const u8, from: usize) ?usize {
+        var offset = from;
+        while (input.len - offset >= 129) : (offset += 128) {
+            var bits: u128 = 0;
+            inline for (0..4) |index| bits |= @as(u128, self.pairWindowBits(input, offset + index * 32)) << (index * 32);
+            if (bits != 0) return offset + @ctz(bits);
+        }
+        while (input.len - offset >= 33) : (offset += 32) {
+            const bits = self.pairWindowBits(input, offset);
+            if (bits != 0) return offset + @ctz(bits);
+        }
+        const tail_width: usize = if (self.third_ok) 3 else 2;
+        while (input.len - offset >= tail_width) : (offset += 1) {
+            const first = if (self.ascii_insensitive) std.ascii.toLower(input[offset]) else input[offset];
+            const second = if (self.ascii_insensitive) std.ascii.toLower(input[offset + 1]) else input[offset + 1];
+            if (std.mem.indexOfScalar(u8, self.pair_first_bytes[0..self.pair_first_count], first) == null or
+                std.mem.indexOfScalar(u8, self.pair_second_bytes[0..self.pair_second_count], second) == null) continue;
+            if (self.third_ok) {
+                const third = if (self.ascii_insensitive) std.ascii.toLower(input[offset + 2]) else input[offset + 2];
+                if (std.mem.indexOfScalar(u8, self.pair_third_bytes[0..self.pair_third_count], third) == null) continue;
+            }
+            return offset;
         }
         return null;
     }

@@ -28,6 +28,6 @@
 
 1. 当前两级 367 项库、28 项 CLI 和共享 regexz 522 项单测通过；最终八套差分共 10033 项通过，含完整 596 项大输入与 2096 项正则。见 [原生正则验收](evidence/native-regex-validation.md) 与 [密集扫描验收](evidence/dense-search-validation.md)。Windows/macOS 编译链接通过，foreign runtime 继续补证。
 2. 原生 byte/Unicode 正则使用 typed spans、UTF-8 suffix 共享和 Pike；编译前检查最终图的字节成本，缓存重复类；普通 nullable fallback 和 lazy rune DFA 的重复扫描已修。Rust 编译边界已补 u32 计数量词、16 MiB 源长度、249 层分组、动态 flag/class 栈、重复展开预检与 100 MiB NFA 接受代理；33/33 探针对照通过。编译临时内存峰值与 regex-automata 的逐字节等价仍未对齐。
-3. stdout 身份过滤与动态发现已完成；规则密集 `.ignore` 使用字面量哈希索引与引用计数快照：普通 40 目录 1.46–1.94×；2000 叶目录 4 线程 1.285×。regexz-src/j1 的 0.981× 小负项保留。继续扩大公共 printer 配置与目录过滤复杂边界。
+3. stdout 身份过滤与动态发现已完成；规则密集 `.ignore` 使用字面量哈希索引与引用计数快照：普通 40 目录 1.46–1.94×；2000 叶目录 4 线程 1.285×。多字面量模式已用共享 trie 与前三字节 SIMD 候选从 0.009× 提升到 0.68–0.82×，仍低于 rg 的 Aho-Corasick，作为负项保留。继续扩大公共 printer 配置与目录过滤复杂边界。
 4. 功能门禁通过后优化一般正则候选过滤、多模式、扫描/计数融合、目录调度与缓存，全部前后负样本继续保存。
 5. 扩展真实语料、冷缓存和库基准，逐项审核全部要求；证据不足时保持目标进行中。
