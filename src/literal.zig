@@ -492,6 +492,40 @@ pub const LiteralSet = struct {
         return null;
     }
 
+    /// Like `find`, but the accept callback also receives the pattern index.
+    /// Prefix-scan callers use the index to verify the complete regex.
+    pub fn findIndexed(self: *LiteralSet, input: []const u8, from: usize, context: anytype, comptime accept: fn (@TypeOf(context), Span, usize) bool) ?Found {
+        if (from > input.len) return null;
+        var cursor = from;
+        while (cursor <= input.len) {
+            const at = if (self.empty) cursor else self.candidate(input, cursor) orelse return null;
+            if (self.trie) |*trie| {
+                var terminals: [32]u32 = undefined;
+                if (trie.matchAt(input, at, self.ascii_insensitive, &terminals)) |count| {
+                    std.mem.sort(u32, terminals[0..count], {}, lessU32);
+                    for (terminals[0..count]) |index| {
+                        const needle = self.needles[index];
+                        const span = Span{ .start = at, .end = at + needle.len };
+                        if (accept(context, span, index)) return .{ .span = span, .pattern_index = index };
+                    }
+                    if (at == input.len) return null;
+                    cursor = at + 1;
+                    continue;
+                }
+            }
+            for (self.needles, 0..) |needle, index| {
+                if (needle.len > input.len - at) continue;
+                const bytes = input[at..][0..needle.len];
+                const equal = if (self.ascii_insensitive) std.ascii.eqlIgnoreCase(needle, bytes) else std.mem.eql(u8, needle, bytes);
+                const span = Span{ .start = at, .end = at + needle.len };
+                if (equal and accept(context, span, index)) return .{ .span = span, .pattern_index = index };
+            }
+            if (at == input.len) return null;
+            cursor = at + 1;
+        }
+        return null;
+    }
+
     fn candidate(self: *LiteralSet, input: []const u8, from: usize) ?usize {
         if (self.trie != null and self.pair_ok) return self.pairCandidate(input, from);
         if (self.multi) |*filter| {

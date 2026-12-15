@@ -104,6 +104,10 @@ pub const Matcher = struct {
     literal_set: ?*LiteralSet = null,
     scan_regular: ?*Regular = null,
     scan_literal_set: ?*LiteralSet = null,
+    /// Literal-prefix candidates for regular patterns whose full scan would
+    /// exceed the combined DFA's choice width.
+    prefix_set: ?*LiteralSet = null,
+    prefix_entries: []usize = &.{},
     scan_set_entry_aligned: bool = false,
     scan_set_byte_mode: ?bool = null,
     line_match_reusable: bool = true,
@@ -120,6 +124,11 @@ pub const Matcher = struct {
         var names: std.ArrayList(capture_mod.Name) = .empty;
         errdefer names.deinit(allocator);
         errdefer {
+            if (self.prefix_set) |set| {
+                set.deinit();
+                allocator.destroy(set);
+            }
+            allocator.free(self.prefix_entries);
             if (self.scan_literal_set) |set| {
                 set.deinit();
                 allocator.destroy(set);
@@ -186,7 +195,10 @@ pub const Matcher = struct {
         }
         self.literal_set = try self.makeLiteralSet(insensitive and !options.unicode);
         self.scan_literal_set = try self.makeRegularLiteralSet();
-        self.scan_regular = try self.makeScanRegular(patterns, insensitive);
+        self.prefix_set = try self.makePrefixSet();
+        // The combined alternation can exceed the search DFA's choice width;
+        // prefix candidates verify each original regex instead.
+        self.scan_regular = if (self.prefix_set == null) try self.makeScanRegular(patterns, insensitive) else null;
         self.capture_names = try names.toOwnedSlice(allocator);
         return self;
     }
@@ -200,6 +212,11 @@ pub const Matcher = struct {
             regular.deinit(self.allocator);
             self.allocator.destroy(regular);
         }
+        if (self.prefix_set) |set| {
+            set.deinit();
+            self.allocator.destroy(set);
+        }
+        self.allocator.free(self.prefix_entries);
         if (self.literal_set) |set| {
             set.deinit();
             self.allocator.destroy(set);
@@ -226,6 +243,7 @@ pub const Matcher = struct {
             const found = self.findLiteralSet(set, input, from, self.scan_set_entry_aligned) orelse return null;
             return found.span;
         }
+        if (self.prefix_set) |set| return self.findPrefix(set, input, from);
         if (self.scan_regular) |regular| {
             var offset = from;
             while (offset <= input.len) {
@@ -617,6 +635,55 @@ pub const Matcher = struct {
 
     /// A unified span-only scan avoids searching the same suffix once per
     /// regular pattern. Captures still use each original pattern's storage.
+    fn makePrefixSet(self: *Matcher) !?*LiteralSet {
+        if (self.entries.len < 1 or self.literal_set != null or self.scan_literal_set != null) return null;
+        var indices: std.ArrayList(usize) = .empty;
+        defer indices.deinit(self.allocator);
+        var needles: std.ArrayList([]const u8) = .empty;
+        defer needles.deinit(self.allocator);
+        for (self.entries, 0..) |entry, index| switch (entry) {
+            .literal => return null,
+            .regular => |regular| {
+                if (regular.regex.program.extended) return null;
+                const prefix = regular.regex.program.literal_prefix orelse return null;
+                if (prefix.len < 2) return null;
+                try indices.append(self.allocator, index);
+                try needles.append(self.allocator, prefix);
+            },
+        };
+        var set = try LiteralSet.init(self.allocator, needles.items, false);
+        errdefer set.deinit();
+        const entries = try indices.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(entries);
+        const result = try self.allocator.create(LiteralSet);
+        result.* = set;
+        self.prefix_entries = entries;
+        return result;
+    }
+
+    const PrefixContext = struct {
+        matcher: *Matcher,
+        input: []const u8,
+        span: ?Span = null,
+
+        fn accept(context: *@This(), prefix: Span, index: usize) bool {
+            const entry = &context.matcher.entries[context.matcher.prefix_entries[index]];
+            const regular = &entry.regular;
+            const found = (regular.regex.findFrom(context.matcher.allocator, context.input, prefix.start, &regular.captures) catch return false) orelse return false;
+            if (found.start != prefix.start) return false;
+            const span = Span{ .start = found.start, .end = found.end };
+            if (!context.matcher.accepts(context.input, span, regular.allows_byte_matches)) return false;
+            context.span = span;
+            return true;
+        }
+    };
+
+    fn findPrefix(self: *Matcher, set: *LiteralSet, input: []const u8, from: usize) !?Span {
+        var context: PrefixContext = .{ .matcher = self, .input = input };
+        _ = set.findIndexed(input, from, &context, PrefixContext.accept) orelse return null;
+        return context.span;
+    }
+
     fn makeScanRegular(self: *Matcher, patterns: []const []const u8, insensitive: bool) !?*Regular {
         if (self.entries.len < 2 or self.literal_set != null or self.scan_set_entry_aligned) return null;
         for (self.entries) |entry| switch (entry) {
