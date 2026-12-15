@@ -347,6 +347,23 @@ fn addPairSplat(bytes: *[16]u8, count: *u8, byte: u8) bool {
     return true;
 }
 
+/// Longest prefix shared by every nonempty needle, comparing folded bytes
+/// when the set is case insensitive.
+fn commonPrefix(needles: []const []const u8, insensitive: bool) usize {
+    if (needles.len == 0) return 0;
+    var length = needles[0].len;
+    for (needles[1..]) |needle| length = @min(length, needle.len);
+    var index: usize = 0;
+    while (index < length) : (index += 1) {
+        const byte = if (insensitive) std.ascii.toLower(needles[0][index]) else needles[0][index];
+        for (needles[1..]) |needle| {
+            const other = if (insensitive) std.ascii.toLower(needle[index]) else needle[index];
+            if (other != byte) return index;
+        }
+    }
+    return length;
+}
+
 pub const LiteralSet = struct {
     allocator: std.mem.Allocator,
     needles: []const []const u8,
@@ -364,6 +381,9 @@ pub const LiteralSet = struct {
     /// instead of the pair filter, whose candidate lanes cost more when the
     /// pair is common but the complete literal is rare.
     single: ?Literal = null,
+    /// Trie sets that share a long prefix scan it with the literal scanner
+    /// before walking the trie; this is more selective than the pair lanes.
+    common: ?Literal = null,
     /// Exact two-byte candidate masks for trie-backed sets.
     pair_ok: bool = false,
     pair_first_bytes: [16]u8 = undefined,
@@ -448,6 +468,10 @@ pub const LiteralSet = struct {
         }
         errdefer self.deinit();
         if (!self.empty and needles.len == 1) self.single = try Literal.init(allocator, needles[0], insensitive);
+        if (!self.empty and needles.len >= 4) {
+            const prefix = commonPrefix(needles, insensitive);
+            if (prefix >= 3) self.common = try Literal.init(allocator, needles[0][0..prefix], insensitive);
+        }
         try self.buildTrie();
         return self;
     }
@@ -459,6 +483,7 @@ pub const LiteralSet = struct {
 
     pub fn deinit(self: *LiteralSet) void {
         if (self.single) |*literal| literal.deinit();
+        if (self.common) |*literal| literal.deinit();
         if (self.trie) |*trie| trie.deinit(self.allocator);
         self.allocator.free(self.needles);
         self.* = undefined;
@@ -534,6 +559,7 @@ pub const LiteralSet = struct {
 
     fn candidate(self: *LiteralSet, input: []const u8, from: usize) ?usize {
         if (self.single) |*literal| return literal.find(input, from);
+        if (self.common) |*literal| return literal.find(input, from);
         if (self.trie != null and self.pair_ok) return self.pairCandidate(input, from);
         if (self.multi) |*filter| {
             if (!self.ascii_insensitive) {
