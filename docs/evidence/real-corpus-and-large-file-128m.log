@@ -1,5 +1,5 @@
-single-literal           rg=    13.72ms zgrep=    14.33ms rg/zgrep=0.957
-single-regex             rg=    13.15ms zgrep=    12.59ms rg/zgrep=1.045
-ten-literal              rg=    13.09ms zgrep=    12.55ms rg/zgrep=1.043
-ten-regex                rg=    13.25ms zgrep=    12.54ms rg/zgrep=1.057
-hundred-absent           rg=    14.72ms zgrep=    15.33ms rg/zgrep=0.961
+single-literal           rg=    15.83ms zgrep=    16.23ms rg/zgrep=0.975
+single-regex             rg=    16.76ms zgrep=    16.84ms rg/zgrep=0.995
+ten-literal              rg=    16.85ms zgrep=    16.51ms rg/zgrep=1.020
+ten-regex                rg=    16.12ms zgrep=    17.23ms rg/zgrep=0.935
+hundred-absent           rg=    17.61ms zgrep=    19.05ms rg/zgrep=0.925

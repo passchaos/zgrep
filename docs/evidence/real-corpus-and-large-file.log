@@ -1,6 +1,6 @@
-single-literal             rg=    5.82ms zgrep=    4.38ms rg/zgrep=1.329
-single-regex               rg=    6.10ms zgrep=    4.54ms rg/zgrep=1.345
-three-literal              rg=    6.75ms zgrep=    4.65ms rg/zgrep=1.451
-three-regex                rg=    7.17ms zgrep=    5.52ms rg/zgrep=1.301
-hundred-regex              rg=    7.02ms zgrep=    5.65ms rg/zgrep=1.242
-hundred-absent             rg=    6.74ms zgrep=    5.38ms rg/zgrep=1.252
+single-literal             rg=    5.87ms zgrep=    4.36ms rg/zgrep=1.344
+single-regex               rg=    5.73ms zgrep=    4.53ms rg/zgrep=1.267
+three-literal              rg=    6.00ms zgrep=    4.46ms rg/zgrep=1.347
+three-regex                rg=    6.69ms zgrep=    4.99ms rg/zgrep=1.340
+hundred-regex              rg=    6.53ms zgrep=    5.37ms rg/zgrep=1.217
+hundred-absent             rg=    6.72ms zgrep=    5.39ms rg/zgrep=1.245
