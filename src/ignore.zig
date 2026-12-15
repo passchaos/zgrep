@@ -74,6 +74,46 @@ const BaseIndex = struct {
     }
 };
 
+/// Reference-counted ignore snapshot. Directory tasks share one snapshot
+/// until a mutation (adding rules or rewinding a scope) requires a private
+/// copy. Cloning is therefore O(1) for leaf directories.
+pub const Shared = struct {
+    allocator: std.mem.Allocator,
+    references: std.atomic.Value(usize) = .init(1),
+    value: Ignore,
+
+    pub fn create(allocator: std.mem.Allocator, value: Ignore) !*Shared {
+        const shared = try allocator.create(Shared);
+        shared.* = .{ .allocator = allocator, .value = value };
+        return shared;
+    }
+
+    pub fn retain(self: *Shared) void {
+        const before = self.references.fetchAdd(1, .monotonic);
+        std.debug.assert(before != 0 and before != std.math.maxInt(usize));
+    }
+
+    pub fn release(self: *Shared) void {
+        const before = self.references.fetchSub(1, .acq_rel);
+        std.debug.assert(before != 0);
+        if (before != 1) return;
+        self.value.deinit();
+        self.allocator.destroy(self);
+    }
+
+    /// Return a handle this caller may mutate. A shared value is copied first;
+    /// the caller must replace its pointer with the returned handle.
+    pub fn unique(self: *Shared, allocator: std.mem.Allocator) !*Shared {
+        if (self.references.load(.acquire) == 1) return self;
+        var copy = try self.value.clone(allocator);
+        errdefer copy.deinit();
+        const created = try allocator.create(Shared);
+        created.* = .{ .allocator = allocator, .value = copy };
+        self.release();
+        return created;
+    }
+};
+
 pub const Ignore = struct {
     allocator: std.mem.Allocator,
     ignore_file_case_insensitive: bool = false,
@@ -150,9 +190,7 @@ pub const Ignore = struct {
     /// other access. Each storage's original allocator must outlive its snapshots
     /// and support its final free on the thread releasing the last reference.
     pub fn clone(self: *Ignore, allocator: std.mem.Allocator) !Ignore {
-        // Move this instance's local additions into a shared immutable base
-        // first, so sibling clones reuse it instead of re-hashing every rule.
-        try self.promote(allocator);
+        // Never mutate the source: it may be shared with concurrent readers.
         return self.cloneFrom(allocator);
     }
 
@@ -176,7 +214,13 @@ pub const Ignore = struct {
         retained = snapshot.files.items.len;
         snapshot.ignore_file_case_insensitive = self.ignore_file_case_insensitive;
         if (self.literal_index.count() != 0) {
-            const base = try BaseIndex.create(allocator, try self.mergedIndex(allocator));
+            var merged = try self.mergedIndex(allocator);
+            errdefer {
+                var values = merged.valueIterator();
+                while (values.next()) |list| list.deinit(allocator);
+                merged.deinit(allocator);
+            }
+            const base = try BaseIndex.create(allocator, merged);
             snapshot.base_index = base;
             snapshot.base_rule_count = self.rules.items.len;
         } else if (self.base_index) |base| {
@@ -232,27 +276,6 @@ pub const Ignore = struct {
             try gop.value_ptr.appendSlice(allocator, entry.value_ptr.items);
         }
         return merged;
-    }
-
-    /// Convert local literal-index entries into an immutable base. With no
-    /// existing base this is a map transfer; merging an older base is rare
-    /// (a nested scope added rules after an earlier snapshot).
-    fn promote(self: *Ignore, allocator: std.mem.Allocator) !void {
-        if (self.literal_index.count() == 0) return;
-        if (self.base_index == null) {
-            const base = try BaseIndex.create(allocator, self.literal_index);
-            self.literal_index = .empty;
-            self.base_index = base;
-            self.base_rule_count = self.rules.items.len;
-            return;
-        }
-        const base = try BaseIndex.create(allocator, try self.mergedIndex(allocator));
-        self.deinitLiteralIndex();
-        self.literal_index.deinit(allocator);
-        self.literal_index = .empty;
-        self.base_index.?.release();
-        self.base_index = base;
-        self.base_rule_count = self.rules.items.len;
     }
 
     pub fn deinit(self: *Ignore) void {
