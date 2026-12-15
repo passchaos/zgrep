@@ -1,0 +1,5 @@
+single-literal           rg=    13.72ms zgrep=    14.33ms rg/zgrep=0.957
+single-regex             rg=    13.15ms zgrep=    12.59ms rg/zgrep=1.045
+ten-literal              rg=    13.09ms zgrep=    12.55ms rg/zgrep=1.043
+ten-regex                rg=    13.25ms zgrep=    12.54ms rg/zgrep=1.057
+hundred-absent           rg=    14.72ms zgrep=    15.33ms rg/zgrep=0.961
