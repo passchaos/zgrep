@@ -55,7 +55,7 @@ extended nullable 无限重复保存隐藏起点，同偏移走出口，保留�
 
 ## 冻结来源
 
-基础提交604d1c3；共享regexz修复提交18199be（已推送origin/main），主库核心提交4285f66；完整文件、依赖、原始/压缩报告和构建指纹见[清单](rust-pattern-source-manifest.json)。所有src/build/tool文件在门禁后保持一致。
+基础提交604d1c3；共享regexz修复提交18199be（已推送origin/main），主库核心提交4285f66、CLI与证据提交7767d2a；完整文件、依赖、原始/压缩报告和构建指纹见[清单](rust-pattern-source-manifest.json)。所有src/build/tool文件在门禁后保持一致。
 
 - CLI：`8ecd5e0685a3b9e8ed648aced06bffa5eac787e0620d6555cc0bb300532ffda7`。
 - library bench：`6b9f12f725efec775ab07d7d559c4c373100f829dc6f8cfa3801f8fe43a1f4dd`。
@@ -105,3 +105,5 @@ extended nullable 无限重复保存隐藏起点，同偏移走出口，保留�
 ## 后续
 
 整体目标继续保持active。本轮解决并验证所列核心语义，下一步继续一般正则的大输入资源与性能、更多语法/ignore边界、规则密集工作量、冷缓存及其他平台runtime。对上一版的负样本需要后续独立分析，当前性能结论限定于本机暖缓存矩阵。
+
+验收日志只规范化末尾空行；清单同时保留原始日志与入库日志的哈希。共享证据格式修正提交55deeff不改变源码或二进制。

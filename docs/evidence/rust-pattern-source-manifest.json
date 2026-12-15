@@ -1307,98 +1307,136 @@
   "logs": {
     "rust-pattern-core-focused.log": {
       "source": "/tmp/zgrep-core-focused-tests.log",
-      "sha256": "30528d104d545421cd5a8a6f35b2085cf9a4c46347d0718319c51b01edafc8a0",
-      "bytes": 200
+      "sha256": "dae184681247e563341aaae5a99294809af00bc121420af7c4e458d4fb71a9fb",
+      "bytes": 199,
+      "original_sha256": "30528d104d545421cd5a8a6f35b2085cf9a4c46347d0718319c51b01edafc8a0",
+      "original_bytes": 200
     },
     "rust-pattern-debug-tests.log": {
       "source": "/tmp/zgrep-current-debug-tests.log",
-      "sha256": "9e33151b0af6ed437fc44908390561d026ff3a849bb42e81bcff28979dea49cf",
-      "bytes": 200
+      "sha256": "2a9fc0dc899116516544bf47e9c0d6dac216103b121e6ade43d09080c586bef8",
+      "bytes": 199,
+      "original_sha256": "9e33151b0af6ed437fc44908390561d026ff3a849bb42e81bcff28979dea49cf",
+      "original_bytes": 200
     },
     "rust-pattern-release-tests.log": {
       "source": "/tmp/zgrep-current-release-tests.log",
-      "sha256": "5616e05cde3eb94055e586b23c9e990b20d19c84e1e06e2d5af3ae7f5012b812",
-      "bytes": 201
+      "sha256": "a366105bef0039f89d32732006a4450f0686a8155db3000c04503083b921fce4",
+      "bytes": 200,
+      "original_sha256": "5616e05cde3eb94055e586b23c9e990b20d19c84e1e06e2d5af3ae7f5012b812",
+      "original_bytes": 201
     },
     "rust-pattern-debug-cli.log": {
       "source": "/tmp/zgrep-current-debug-cli.log",
-      "sha256": "f23b239f4f0440f3a0e557d4ef0333c95c6674d7d96c94a753aa005f4954942a",
-      "bytes": 202
+      "sha256": "15a82528b4a9d63eee64fac4f8e96687b1d353ff47b5c6e8e2badc269ebf3a92",
+      "bytes": 201,
+      "original_sha256": "f23b239f4f0440f3a0e557d4ef0333c95c6674d7d96c94a753aa005f4954942a",
+      "original_bytes": 202
     },
     "rust-pattern-release-cli.log": {
       "source": "/tmp/zgrep-current-release-cli.log",
-      "sha256": "e1a776f9b6b518f6c4520b0792020b72d2176d6c0a626f13daf8da39b11aa9f3",
-      "bytes": 202
+      "sha256": "ef050370e251d4ef1de914229ec799f11d7b513e645db2d5df507f2aee1f0b24",
+      "bytes": 201,
+      "original_sha256": "e1a776f9b6b518f6c4520b0792020b72d2176d6c0a626f13daf8da39b11aa9f3",
+      "original_bytes": 202
     },
     "rust-pattern-regexz-debug.log": {
       "source": "/tmp/regexz-word-context-debug.log",
-      "sha256": "d072131c4186e6020a5f6831a528964841da693117893a6c00f01d4c114dcec7",
-      "bytes": 179
+      "sha256": "32f7a7974b04d2e0e304ae3a56f35c15d55c2506a99aac1b65c9656d55a24093",
+      "bytes": 178,
+      "original_sha256": "d072131c4186e6020a5f6831a528964841da693117893a6c00f01d4c114dcec7",
+      "original_bytes": 179
     },
     "rust-pattern-regexz-release.log": {
       "source": "/tmp/regexz-word-context-release.log",
-      "sha256": "4787c0acfa16abd2eb7c72127948d7e59786b96fbf1da9cb9e804205149043c5",
-      "bytes": 179
+      "sha256": "c761a1054739011257a5aa37f8ba90cefbf0ef7a03dd817a77d127094d1cb460",
+      "bytes": 178,
+      "original_sha256": "4787c0acfa16abd2eb7c72127948d7e59786b96fbf1da9cb9e804205149043c5",
+      "original_bytes": 179
     },
     "rust-pattern-final-debug-tests.log": {
       "source": "/tmp/zgrep-rust-pattern-final-debug-tests.log",
-      "sha256": "38949fee7d31f7b32ee7b11768ff34e7698b8c885bcb33f7b4411781b1bf6f73",
-      "bytes": 200
+      "sha256": "338c773051f56ec71ca8ed4ad8d6e13ded74ade25ff56d9cf7d54b435f92fba8",
+      "bytes": 199,
+      "original_sha256": "38949fee7d31f7b32ee7b11768ff34e7698b8c885bcb33f7b4411781b1bf6f73",
+      "original_bytes": 200
     },
     "rust-pattern-final-release-tests.log": {
       "source": "/tmp/zgrep-rust-pattern-final-release-tests.log",
-      "sha256": "8da0b0a316c8241403b5065d69b8d88516a16344d0913345a91d2b404556e7d3",
-      "bytes": 201
+      "sha256": "bd593fd0d721bac47150fde0c87883ef5947e6f68df7b4d1a81fe28c0a6c638d",
+      "bytes": 200,
+      "original_sha256": "8da0b0a316c8241403b5065d69b8d88516a16344d0913345a91d2b404556e7d3",
+      "original_bytes": 201
     },
     "rust-pattern-final-debug-cli.log": {
       "source": "/tmp/zgrep-rust-pattern-final-debug-cli.log",
-      "sha256": "7091f6efeb8453ca81d535ebfae509702e60067cfb5c2587b57ba6487a2c4c65",
-      "bytes": 202
+      "sha256": "f5ff3a42ebd4c90136f685b9d586004f97a30e10ba13674e13581a59125127c0",
+      "bytes": 201,
+      "original_sha256": "7091f6efeb8453ca81d535ebfae509702e60067cfb5c2587b57ba6487a2c4c65",
+      "original_bytes": 202
     },
     "rust-pattern-final-release-cli.log": {
       "source": "/tmp/zgrep-rust-pattern-final-release-cli.log",
-      "sha256": "ffd35ffeb271582848e0c8bb64f9cdb7a2787a3beb2241e102dfa26b2389c3f5",
-      "bytes": 203
+      "sha256": "3e6267d6283b0b9a4078feb71ba5c4a5072310af972d7a1a4b399dcbf244be05",
+      "bytes": 202,
+      "original_sha256": "ffd35ffeb271582848e0c8bb64f9cdb7a2787a3beb2241e102dfa26b2389c3f5",
+      "original_bytes": 203
     },
     "rust-pattern-final-regexz-debug.log": {
       "source": "/tmp/regexz-rust-pattern-final-debug.log",
-      "sha256": "000fde922e32474a8318774e60863219896afe4e04584849b5cf1491be8d2189",
-      "bytes": 179
+      "sha256": "51571573fe97bf6e70dee58f73ad39f014894e49e7041316c96ba10eb47d1fd1",
+      "bytes": 178,
+      "original_sha256": "000fde922e32474a8318774e60863219896afe4e04584849b5cf1491be8d2189",
+      "original_bytes": 179
     },
     "rust-pattern-final-regexz-release.log": {
       "source": "/tmp/regexz-rust-pattern-final-release.log",
-      "sha256": "5219fdabbd6a1f1b95fca09128abcdf1c40b93148fef51fd6f0361c3d264fe5e",
-      "bytes": 179
+      "sha256": "d7658a1f8e070b433d4431876e50375d119fb18ec593c0ed30352be52d3ba7ec",
+      "bytes": 178,
+      "original_sha256": "5219fdabbd6a1f1b95fca09128abcdf1c40b93148fef51fd6f0361c3d264fe5e",
+      "original_bytes": 179
     },
     "rust-pattern-final-focused.log": {
       "source": "/tmp/zgrep-rust-pattern-final-focused.log",
-      "sha256": "70e41b5b2803c868470015912d2b2b9fd9b2e136c62cd4f7b652c4ee314c7577",
-      "bytes": 199
+      "sha256": "cd2eb5b2e48f83450984ad9fc02643b71f2a4a4d591f8cff07bf02a6aab83d60",
+      "bytes": 198,
+      "original_sha256": "70e41b5b2803c868470015912d2b2b9fd9b2e136c62cd4f7b652c4ee314c7577",
+      "original_bytes": 199
     },
     "rust-pattern-final-summary-focused.log": {
       "source": "/tmp/zgrep-rust-pattern-summary-focused.log",
-      "sha256": "26baab785ea80d0189bf2f05e414f3171ad4dcaa1924c771e1481adb6ef226dd",
-      "bytes": 196
+      "sha256": "0956f0fc0ee87b7ca583d7b5915ea08378281ab96dfff91c0951f4be50255140",
+      "bytes": 195,
+      "original_sha256": "26baab785ea80d0189bf2f05e414f3171ad4dcaa1924c771e1481adb6ef226dd",
+      "original_bytes": 196
     },
     "rust-pattern-final-build.log": {
       "source": "/tmp/zgrep-rust-pattern-final-build.log",
-      "sha256": "68bb35f95802c350baa8218babf23a9ad4077e7a615cd479a07b1dda0c5d03fb",
-      "bytes": 166
+      "sha256": "9188ba27c6723c8652521c3f99c84c03ed62dec72787ac87f298479db563a1ff",
+      "bytes": 165,
+      "original_sha256": "68bb35f95802c350baa8218babf23a9ad4077e7a615cd479a07b1dda0c5d03fb",
+      "original_bytes": 166
     },
     "rust-pattern-final-bench-build.log": {
       "source": "/tmp/zgrep-rust-pattern-final-bench-build.log",
-      "sha256": "21480a2cbafb2e5aedf1b7e5589e4242cd104587ea5c43c68d4d8fa7c05d2e26",
-      "bytes": 196
+      "sha256": "baa7ff2cff002b68c589d79f357a60a4a3c15f553a9828f2b7183e9180aefffd",
+      "bytes": 195,
+      "original_sha256": "21480a2cbafb2e5aedf1b7e5589e4242cd104587ea5c43c68d4d8fa7c05d2e26",
+      "original_bytes": 196
     },
     "rust-pattern-cross-windows.log": {
       "source": "/tmp/zgrep-rust-pattern-cross-windows.log",
-      "sha256": "93dec9e692c5a602c35d5df2d642bdd00d3c1f5a6b937795f3837d431f674657",
-      "bytes": 178
+      "sha256": "378adb8f14fcba286650a5804ec2da0c0af25a775cfb642fc0814e92dbf856ac",
+      "bytes": 177,
+      "original_sha256": "93dec9e692c5a602c35d5df2d642bdd00d3c1f5a6b937795f3837d431f674657",
+      "original_bytes": 178
     },
     "rust-pattern-cross-macos.log": {
       "source": "/tmp/zgrep-rust-pattern-cross-macos.log",
-      "sha256": "1fe7ace0f742c361712c81f0dfcf75e4772cfc931e5109228ecd2c6fbe0d0da4",
-      "bytes": 173
+      "sha256": "9a85f3327d057b5a16ac521ee5c7fddbbe1f48c773b153815580c09b4b662b73",
+      "bytes": 172,
+      "original_sha256": "1fe7ace0f742c361712c81f0dfcf75e4772cfc931e5109228ecd2c6fbe0d0da4",
+      "original_bytes": 173
     }
   },
   "source_unchanged_after_gates": true,
@@ -1421,13 +1459,16 @@
   },
   "committed_repositories": {
     "regexz": {
-      "head": "18199be2b98f0fc5529e6d007bc5c6f55a02f72e",
+      "head": "55deeff38459068383b32bf6b0c7352386d4a730",
       "base": "5673dbf2b4b88e44f6ba5b05543e760d695fcc91",
       "source_sha256": "1243a0530cc00e9b43a61c1135ae55a007a9ac963bc35930d6d1cbab23e9ff11",
-      "pushed_to": "origin/main"
+      "pushed_to": "origin/main",
+      "implementation_head": "18199be2b98f0fc5529e6d007bc5c6f55a02f72e"
     }
   },
   "implementation_commits": {
-    "core": "4285f66a436b7c591d391cce241e5e8e3558ed27"
-  }
+    "core": "4285f66a436b7c591d391cce241e5e8e3558ed27",
+    "cli": "7767d2aab673d9b3006ef142b473fbfdfe0e153b"
+  },
+  "logs_trimmed_trailing_blank_lines": true
 }
