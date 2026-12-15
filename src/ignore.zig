@@ -45,6 +45,35 @@ pub const AddReport = struct {
     }
 };
 
+/// Immutable literal index shared by snapshots. It covers rules
+/// `[0, base_rule_count)` of the owning Ignore; later rules live in the
+/// instance's local map. Cloning therefore retains a snapshot instead of
+/// re-hashing every literal rule.
+const BaseIndex = struct {
+    allocator: std.mem.Allocator,
+    references: std.atomic.Value(usize) = .init(1),
+    map: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
+
+    fn create(allocator: std.mem.Allocator, map: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32))) !*BaseIndex {
+        const base = try allocator.create(BaseIndex);
+        base.* = .{ .allocator = allocator, .map = map };
+        return base;
+    }
+    fn retain(self: *BaseIndex) void {
+        const before = self.references.fetchAdd(1, .monotonic);
+        std.debug.assert(before != 0 and before != std.math.maxInt(usize));
+    }
+    fn release(self: *BaseIndex) void {
+        const before = self.references.fetchSub(1, .acq_rel);
+        std.debug.assert(before != 0);
+        if (before != 1) return;
+        var values = self.map.valueIterator();
+        while (values.next()) |list| list.deinit(self.allocator);
+        self.map.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+};
+
 pub const Ignore = struct {
     allocator: std.mem.Allocator,
     ignore_file_case_insensitive: bool = false,
@@ -55,6 +84,9 @@ pub const Ignore = struct {
     /// may be redefined by a deeper scope); matching merges them with the
     /// remaining rules in descending index order.
     literal_index: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
+    /// Immutable index for rules `[0, base_rule_count)` shared by clones.
+    base_index: ?*BaseIndex = null,
+    base_rule_count: usize = 0,
 
     const File = struct {
         storage: *Storage,
@@ -117,13 +149,23 @@ pub const Ignore = struct {
     /// different threads. Synchronize mutations of the same instance with any
     /// other access. Each storage's original allocator must outlive its snapshots
     /// and support its final free on the thread releasing the last reference.
-    pub fn clone(self: *const Ignore, allocator: std.mem.Allocator) !Ignore {
+    pub fn clone(self: *Ignore, allocator: std.mem.Allocator) !Ignore {
+        // Move this instance's local additions into a shared immutable base
+        // first, so sibling clones reuse it instead of re-hashing every rule.
+        try self.promote(allocator);
+        return self.cloneFrom(allocator);
+    }
+
+    /// Snapshot without mutating the source. Used where only a `*const`
+    /// instance is available; it may build one immutable index copy.
+    pub fn cloneFrom(self: *const Ignore, allocator: std.mem.Allocator) !Ignore {
         var snapshot = Ignore.init(allocator);
         var retained: usize = 0;
         errdefer {
             for (snapshot.files.items[0..retained]) |file| file.storage.release();
             snapshot.deinitLiteralIndex();
             snapshot.literal_index.deinit(allocator);
+            if (snapshot.base_index) |base| base.release();
             snapshot.rules.deinit(allocator);
             snapshot.files.deinit(allocator);
         }
@@ -133,16 +175,94 @@ pub const Ignore = struct {
         for (snapshot.files.items) |file| file.storage.retain();
         retained = snapshot.files.items.len;
         snapshot.ignore_file_case_insensitive = self.ignore_file_case_insensitive;
-        for (snapshot.rules.items, 0..) |rule, index| {
-            if (rule.literal_indexed) try snapshot.addLiteralRule(index, rule.pattern);
+        if (self.literal_index.count() != 0) {
+            const base = try BaseIndex.create(allocator, try self.mergedIndex(allocator));
+            snapshot.base_index = base;
+            snapshot.base_rule_count = self.rules.items.len;
+        } else if (self.base_index) |base| {
+            base.retain();
+            snapshot.base_index = base;
+            snapshot.base_rule_count = self.base_rule_count;
         }
         return snapshot;
+    }
+
+    /// Copy base and local literal entries into one map. Keys borrow rule
+    /// pattern storage, which the snapshot shares through retained files.
+    fn mergedIndex(self: *const Ignore, allocator: std.mem.Allocator) !std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) {
+        var merged: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty;
+        errdefer {
+            var values = merged.valueIterator();
+            while (values.next()) |list| list.deinit(allocator);
+            merged.deinit(allocator);
+        }
+        if (self.base_index) |base| {
+            var base_values = base.map.iterator();
+            while (base_values.next()) |entry| {
+                var valid = true;
+                for (entry.value_ptr.items) |index| {
+                    if (index >= self.base_rule_count) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) {
+                    var kept: std.ArrayListUnmanaged(u32) = .empty;
+                    errdefer kept.deinit(allocator);
+                    for (entry.value_ptr.items) |index| {
+                        if (index < self.base_rule_count) try kept.append(allocator, index);
+                    }
+                    if (kept.items.len == 0) {
+                        kept.deinit(allocator);
+                        continue;
+                    }
+                    const gop = try merged.getOrPut(allocator, entry.key_ptr.*);
+                    gop.value_ptr.* = kept;
+                    continue;
+                }
+                const gop = try merged.getOrPut(allocator, entry.key_ptr.*);
+                gop.value_ptr.* = .empty;
+                try gop.value_ptr.appendSlice(allocator, entry.value_ptr.items);
+            }
+        }
+        var local_values = self.literal_index.iterator();
+        while (local_values.next()) |entry| {
+            const gop = try merged.getOrPut(allocator, entry.key_ptr.*);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.appendSlice(allocator, entry.value_ptr.items);
+        }
+        return merged;
+    }
+
+    /// Convert local literal-index entries into an immutable base. With no
+    /// existing base this is a map transfer; merging an older base is rare
+    /// (a nested scope added rules after an earlier snapshot).
+    fn promote(self: *Ignore, allocator: std.mem.Allocator) !void {
+        if (self.literal_index.count() == 0) return;
+        if (self.base_index == null) {
+            const base = try BaseIndex.create(allocator, self.literal_index);
+            self.literal_index = .empty;
+            self.base_index = base;
+            self.base_rule_count = self.rules.items.len;
+            return;
+        }
+        const base = try BaseIndex.create(allocator, try self.mergedIndex(allocator));
+        self.deinitLiteralIndex();
+        self.literal_index.deinit(allocator);
+        self.literal_index = .empty;
+        self.base_index.?.release();
+        self.base_index = base;
+        self.base_rule_count = self.rules.items.len;
     }
 
     pub fn deinit(self: *Ignore) void {
         self.restore(0);
         self.deinitLiteralIndex();
         self.literal_index.deinit(self.allocator);
+        if (self.base_index) |base| {
+            base.release();
+            self.base_index = null;
+        }
         self.rules.deinit(self.allocator);
         self.files.deinit(self.allocator);
         self.* = undefined;
@@ -165,9 +285,17 @@ pub const Ignore = struct {
         std.debug.assert(position <= self.files.items.len);
         while (self.files.items.len > position) {
             const file = self.files.pop().?;
+            if (file.first_rule < self.base_rule_count) self.trimBase(file.first_rule);
             self.removeLiteralRules(file.first_rule);
             file.storage.release();
         }
+    }
+
+    /// Rewind the shared base below `first_rule` without allocating. Entries
+    /// at or above the new limit stay in the shared map until it is released
+    /// or merged, but matching ignores them.
+    fn trimBase(self: *Ignore, first_rule: usize) void {
+        self.base_rule_count = @min(self.base_rule_count, first_rule);
     }
 
     fn addLiteralRule(self: *Ignore, index: usize, pattern: []const u8) !void {
@@ -353,21 +481,32 @@ pub const Ignore = struct {
             (if (self.literal_index.get(basename)) |list| list.items else null)
         else
             null;
+        const base_list: ?[]const u32 = if (use_index and self.base_index != null)
+            (if (self.base_index.?.map.get(basename)) |list| list.items else null)
+        else
+            null;
         var literal_cursor: usize = if (literal_list) |list| list.len else 0;
+        var base_cursor: usize = if (base_list) |list| list.len else 0;
+        while (base_cursor > 0 and base_list.?[base_cursor - 1] >= self.base_rule_count) base_cursor -= 1;
         var rule_cursor = self.rules.items.len;
         while (true) {
             while (rule_cursor > 0 and use_index and self.rules.items[rule_cursor - 1].literal_indexed) rule_cursor -= 1;
-            var index: ?usize = if (rule_cursor > 0) rule_cursor - 1 else null;
+            const rule_head: ?usize = if (rule_cursor > 0) rule_cursor - 1 else null;
+            var index: ?usize = rule_head;
             if (literal_cursor > 0) {
                 const literal_index = literal_list.?[literal_cursor - 1];
-                if (index == null or literal_index > index.?) {
-                    index = literal_index;
-                    literal_cursor -= 1;
-                } else rule_cursor = index.?;
-            } else if (index) |r| {
-                rule_cursor = r;
+                if (index == null or literal_index > index.?) index = literal_index;
+            }
+            if (base_cursor > 0) {
+                const base_index = base_list.?[base_cursor - 1];
+                if (index == null or base_index > index.?) index = base_index;
             }
             const current = index orelse break;
+            if (rule_head) |r| {
+                if (current == r) rule_cursor = r;
+            }
+            if (literal_cursor > 0 and current == literal_list.?[literal_cursor - 1]) literal_cursor -= 1;
+            if (base_cursor > 0 and current == base_list.?[base_cursor - 1]) base_cursor -= 1;
             const rule = self.rules.items[current];
             if (rule.directory_only and !is_dir) continue;
             if (filter_git and rule.source.isGit()) {

@@ -89,7 +89,7 @@ pub const Context = struct {
         if (list.shouldStop()) return;
         const allocator = list.allocator;
         const io = self.io;
-        var ignore = try self.ignore.clone(allocator);
+        var ignore = try self.ignore.cloneFrom(allocator);
         defer ignore.deinit();
         var walker = Walker{ .list = list, .io = io, .ignore = &ignore, .options = self.options, .cwd = self.cwd, .delegate = delegate };
         defer walker.ancestors.deinit(allocator);

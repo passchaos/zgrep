@@ -29,7 +29,7 @@ from regex_differential import REPOSITORY, source_description, source_snapshot
 DEFAULT_RG = "/home/passchaos/Work/ripgrep/target/release/rg"
 
 
-def generate(root: Path, rules: int, files: int) -> dict:
+def generate(root: Path, rules: int, files: int, directories: int) -> dict:
     """One rule per file name; every fifth file is ignored by its rule."""
     corpus = root / "corpus"
     corpus.mkdir()
@@ -37,7 +37,7 @@ def generate(root: Path, rules: int, files: int) -> dict:
     expected = 0
     ignored = 0
     for index in range(files):
-        directory = corpus / f"d{index % 40:02d}"
+        directory = corpus / f"d{index % directories:04d}"
         directory.mkdir(exist_ok=True)
         name = f"noise-{index:04d}.dat" if index % 5 == 0 else f"part-{index:04d}.dat"
         (directory / name).write_bytes(b"needle\n")
@@ -50,7 +50,7 @@ def generate(root: Path, rules: int, files: int) -> dict:
     (corpus / ".ignore").write_bytes("".join(lines).encode("ascii"))
     # An empty marker keeps accidental parent rules from changing the corpus.
     (corpus / "marker.txt").write_bytes(b"marker\n")
-    return {"rules": rules, "files": files, "ignored_files": ignored,
+    return {"rules": rules, "files": files, "directories": directories, "ignored_files": ignored,
             "expected_matches": expected, "corpus_bytes": files * len(b"needle\n"),
             "rule_bytes": sum(len(line) for line in lines)}
 
@@ -87,6 +87,7 @@ def main() -> int:
     parser.add_argument("--rg", default=DEFAULT_RG)
     parser.add_argument("--rules", type=int, default=2000)
     parser.add_argument("--files", type=int, default=2000)
+    parser.add_argument("--dirs", type=int, default=40, help="number of leaf directories")
     parser.add_argument("--cpus", default="4,5,6,7")
     parser.add_argument("--threads", default="1,4")
     parser.add_argument("--samples", type=int, default=7)
@@ -103,7 +104,7 @@ def main() -> int:
         threads = [int(part) for part in args.threads.split(",") if part]
     except ValueError:
         parser.error("--cpus and --threads must be comma-separated integers")
-    if not cpus or not threads or args.samples < 5 or args.warmups < 0 or args.rules < 1 or args.files < 1 or args.timeout <= 0:
+    if not cpus or not threads or args.samples < 5 or args.warmups < 0 or args.rules < 1 or args.files < 1 or args.dirs < 1 or args.timeout <= 0:
         parser.error("samples >= 5, warmups >= 0, rules/files >= 1, positive timeout")
     started = time.perf_counter()
     report: dict = {"schema_version": 1, "kind": "zgrep-ignore-dense-benchmark",
@@ -135,7 +136,7 @@ def main() -> int:
                                  "load_average_start": list(os.getloadavg()) if hasattr(os, "getloadavg") else None}
         with tempfile.TemporaryDirectory(prefix="zgrep-ignore-benchmark-", dir=args.workdir) as temporary:
             root = Path(temporary)
-            corpus = generate(root, args.rules, args.files)
+            corpus = generate(root, args.rules, args.files, args.dirs)
             report["corpus"] = corpus
             environment = {"rg": rg, "env": benchmark_environment(root)}
             common = ["--color=never", "--no-heading", "--count-matches", "-F", "needle"]
