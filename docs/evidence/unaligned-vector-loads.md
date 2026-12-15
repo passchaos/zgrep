@@ -30,6 +30,7 @@ pair/trie 扫描用 `input[offset..][0..32].*` 读取 32 字节窗口。Zig/LLVM
 - [40 项一般正则](unaligned-vector-loads-resource-benchmark.json.gz)：40/40 领先 RG，1.270–23.110×，中位 2.515×；相对 `61ef8ed` 中位 0.983×，26/40 不超过 1，最低 0.847×（复杂 nested-lazy 正则，不走窗口扫描）。
 - [九项库基准](unaligned-vector-loads-library-benchmark.json.gz)：九项全部领先 Rust 参考，1.325–2.591×。
 - [20 项目录基准](unaligned-vector-loads-discovery.json.gz)：20/20 验证，对 RG 1.082–2.259×；相对 `61ef8ed` 为 0.919–1.044×，14 项负值，目录发现路径未改，属噪声。
+- [五场景端到端](unaligned-vector-loads-benchmark.json.gz)：ascii-rare/dense/absent 1.065/1.093/1.388×，regex-dense 1.622×，many-small-files 1.216×，全部领先。
 
 ## 完整回归
 
