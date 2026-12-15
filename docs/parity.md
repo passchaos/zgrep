@@ -15,15 +15,15 @@ and makes the script exit with `2`, even if the search outputs agreed.
 
 The table describes behavior exercised by the differential suite. Suite 9
 retains all 1893 suite 8 cases and adds 200 seeded multi-pattern cases. The
-current [serial report](evidence/parallel-serial-differential.json),
-[parallel report](evidence/parallel-differential.json) and
-[validation record](evidence/parallel-validation.md) identify the tested build.
-Earlier reports remain separate from final evidence.
+current [serial report](evidence/rust-pattern-serial-final.json.gz),
+[parallel report](evidence/rust-pattern-parallel-final.json.gz) and
+[validation record](evidence/rust-pattern-validation.md) identify the tested build.
+Earlier reports remain separate from final evidence. The additional Rust regex matrix passes 2096/2096 cases, and the ordered pattern-source/stdin matrix passes 244/244; their complete reports and source fingerprints are retained in the validation record.
 
 | Area | Options and behavior |
 | --- | --- |
-| Patterns | Positional `PATTERN`, repeated `-e PATTERN`, `-f FILE` with one pattern per line, basic regular expressions, `-F` fixed strings |
-| Matching | `-i`, `-s`, `-S`, `-w`, `-x`, `-v` |
+| Patterns | Positional `PATTERN`, ordered `-e PATTERN`, `-f FILE` and `-f -`, first-duplicate retention, strict pattern UTF-8, late explicit-source path allocation, regular expressions, `-F` fixed strings |
+| Matching | `-i`, `-s`, `-S`, `-w`, `-x`, `-v`; scoped byte/Unicode, Rust flags, ASCII POSIX classes, source syntax validation and capture ordering |
 | Output | Matching lines, `-n`, `-b`, `--column`, `-o`, `-c`, `--count-matches`, `-q`, `-l`, `--files-without-match` |
 | Replacement and structured output | `-r` / `--replace`, capture references, `--json`, `--stats`, mode ordering and complete JSON/statistics contracts |
 | File names | Multiple paths, `--no-filename` / `-I`, `--with-filename` / `-H`, `-0` NUL filename delimiters |

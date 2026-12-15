@@ -1,0 +1,5 @@
+Build Summary: 3/3 steps succeeded; 40/40 tests passed
+test-lib success
++- run test 40 pass (40 total) 129ms MaxRSS:12M
+   +- compile test Debug native success 510ms MaxRSS:221M
+

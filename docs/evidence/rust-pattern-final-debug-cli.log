@@ -1,0 +1,6 @@
+Build Summary: 4/4 steps succeeded; 24/24 tests passed
+test-cli success
++- run test 24 pass (24 total) 29ms MaxRSS:14M
+   +- compile test Debug native success 472ms MaxRSS:260M
+      +- options cached
+

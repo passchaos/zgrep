@@ -75,7 +75,7 @@ const Context = struct {
         const options = self.config.options;
         if (options.mode == .files) {
             if (!options.quiet) {
-                const display_path = if (self.config.strip_cwd_prefix and std.mem.startsWith(u8, path, "./")) path[2..] else path;
+                const display_path = file_search.displayPath(self.config, path);
                 try writer.writeAll(display_path);
                 try writer.writeByte(if (options.null_filename) 0 else '\n');
             }

@@ -28,6 +28,10 @@ pub const Result = struct {
     emitted: bool,
 };
 
+pub fn displayPath(config: Config, path: []const u8) []const u8 {
+    return if (std.mem.eql(u8, path, "-")) "<stdin>" else if (config.strip_cwd_prefix and std.mem.startsWith(u8, path, "./")) path[2..] else path;
+}
+
 pub fn run(resources: Resources, config: Config, path: []const u8, writer: *std.Io.Writer, inter_file_break: bool) !Result {
     const options = config.options;
     const matcher = resources.matcher;
@@ -43,7 +47,7 @@ pub fn run(resources: Resources, config: Config, path: []const u8, writer: *std.
     }
     const searcher = zgrep.Searcher.init(resources.allocator, search_options);
     const started = std.Io.Clock.awake.now(resources.io);
-    const display_path = if (std.mem.eql(u8, path, "-")) "<stdin>" else if (config.strip_cwd_prefix and std.mem.startsWith(u8, path, "./")) path[2..] else path;
+    const display_path = displayPath(config, path);
     var counting = zgrep.printer.Counting.init(writer);
     var printer = Printer{
         .writer = if (options.statistics) &counting.writer else writer,
@@ -64,7 +68,12 @@ pub fn run(resources: Resources, config: Config, path: []const u8, writer: *std.
         .binary_policy = search_options.binary,
         .inter_file_break = inter_file_break,
     };
-    const use_json = options.mode == .json or (options.statistics and (options.mode != .lines or options.quiet));
+    // Summary printers rediscover matches in the complete event context.
+    // Keep assertion-free line counters on their fused search path.
+    const summary_count = !options.quiet and
+        (options.mode == .count_matches or (options.mode == .count and (options.only_matching or search_options.multiline))) and
+        (search_options.multiline or !matcher.canReuseLineMatch());
+    const use_json = summary_count or options.mode == .json or (options.statistics and (options.mode != .lines or options.quiet));
     var json = zgrep.printer.Json.init(resources.allocator, writer, display_path, .{
         .matcher = matcher,
         .line_number = options.json_line_number,
@@ -117,7 +126,7 @@ pub fn run(resources: Resources, config: Config, path: []const u8, writer: *std.
                 try writer.writeAll(display_path);
                 try writer.writeByte(if (options.null_filename) 0 else ':');
             }
-            try writer.print("{d}", .{if (options.mode == .count and !options.only_matching and !search_options.multiline) stats.match_groups else stats.matches});
+            try writer.print("{d}", .{if (options.mode == .count and !options.only_matching and !search_options.multiline) stats.match_groups else if (summary_count) json.stats.matches else stats.matches});
             try printer.lineTerminator();
         },
         .files_with, .files_without => if (!binary_quit and matched) {
@@ -135,6 +144,35 @@ pub fn initReplacer(allocator: std.mem.Allocator, options: *const Options) !?zgr
     replacer.terminator = options.search.terminator;
     replacer.crlf = options.search.crlf;
     return replacer;
+}
+
+test "summary count rediscovers multiline source context and excludes CRLF raw duplicates" {
+    for ([_]struct { input: []const u8, patterns: []const []const u8, word: bool = false, expected: []const u8 }{
+        .{ .input = "a\r\nb", .patterns = &.{"(?:\\p{Co})*$"}, .expected = "1\r\n" },
+        .{ .input = "a\r\nb\r\n", .patterns = &.{"(?:\\p{Co})*$"}, .expected = "2\r\n" },
+        .{ .input = "a\n \n", .patterns = &.{ "(?-u:(?-u:^\\s))", "(?u:\\x61\\zfoo\\z)" }, .word = true, .expected = "1\r\n" },
+    }) |example| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input", .data = example.input });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "input", std.testing.allocator);
+        defer std.testing.allocator.free(path);
+        var options = Options.init(std.testing.allocator);
+        defer options.deinit();
+        options.mode = .count_matches;
+        options.match = .{ .multiline = true, .crlf = true, .word = example.word };
+        options.search = .{ .multiline = true, .crlf = true, .count_matches = true, .binary = .text, .bom_sniffing = false };
+        for (example.patterns) |pattern| try options.addPattern(pattern);
+        var matcher = try zgrep.Matcher.init(std.testing.allocator, example.patterns, options.match);
+        defer matcher.deinit();
+        var workspace = zgrep.SearchWorkspace.init(std.testing.allocator);
+        defer workspace.deinit();
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        const result = try run(.{ .allocator = std.testing.allocator, .io = std.testing.io, .matcher = &matcher, .workspace = &workspace }, .{ .options = &options, .input = .{ .mmap = .never }, .filename = false }, path, &output.writer, false);
+        try std.testing.expect(result.matched);
+        try std.testing.expectEqualStrings(example.expected, output.written());
+    }
 }
 
 pub fn elapsedNs(started: std.Io.Timestamp, io: std.Io) u64 {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const zgrep = @import("zgrep");
 const Options = @import("options.zig").Options;
+const patterns = @import("patterns.zig");
 const file_search = @import("file_search.zig");
 const parallel = @import("parallel.zig");
 const stdout_identity = @import("stdout_identity.zig");
@@ -69,21 +70,25 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
         options.walk.types = matcher;
     }
     options.walk.environment = init.environ_map;
-    for (options.pattern_files.items) |path| {
-        const data = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .unlimited);
-        if (data.len != 0) {
-            var lines = std.mem.splitScalar(u8, data, '\n');
-            while (lines.next()) |line| {
-                if (line.len == 0 and lines.index == null and data[data.len - 1] == '\n') break;
-                try options.patterns.append(allocator, std.mem.trimEnd(u8, line, "\r"));
-            }
-        }
-    }
-    if (options.mode != .files and options.patterns.items.len == 0 and options.pattern_files.items.len == 0) return error.MissingPattern;
-    if (options.mode != .files and options.search.max_count == 0) return 1;
+    var pattern_failure: patterns.Failure = .{};
+    var loaded_patterns = patterns.load(&options, init.io, &pattern_failure) catch |err| {
+        const message: ?[]const u8 = switch (err) {
+            error.StdinAlreadyConsumed => "zgrep: stdin has already been consumed\n",
+            error.StdinSearchConflict => "zgrep: attempted to read patterns or input file paths from stdin while also searching stdin\n",
+            else => null,
+        };
+        if (message) |bytes| {
+            try std.Io.File.stderr().writeStreamingAll(init.io, bytes);
+        } else if (pattern_failure.path) |path| {
+            try diagnosticLine(init.io, path, err, pattern_failure.line);
+        } else return err;
+        return 2;
+    };
+    defer loaded_patterns.deinit();
+    if (options.mode != .files and (options.search.max_count == 0 or (options.patterns.items.len == 0 and !options.search.invert))) return 1;
     var implicit_cwd = false;
     if (options.paths.items.len == 0) {
-        implicit_cwd = options.mode == .files or !(try isReadableStdin(init.io));
+        implicit_cwd = options.mode == .files or loaded_patterns.stdin_consumed or !(try isReadableStdin(init.io));
         try options.paths.append(allocator, if (implicit_cwd) "." else "-");
     }
     if (options.mode != .files) options.walk.exclude_file = try stdout_identity.get(output.file, init.io);
@@ -135,7 +140,7 @@ fn runWithOutput(init: std.process.Init, output: *std.Io.File.Writer, started: s
     }
     if (options.mode == .files) {
         if (!options.quiet) for (files.paths.items) |path| {
-            const display_path = if (config.strip_cwd_prefix and std.mem.startsWith(u8, path, "./")) path[2..] else path;
+            const display_path = file_search.displayPath(config, path);
             try writer.writeAll(display_path);
             try writer.writeByte(if (options.null_filename) 0 else '\n');
         };
@@ -273,8 +278,10 @@ test "implicit stdin probes preserve cancellation and ignore metadata failures" 
 }
 
 test {
+    _ = @import("file_search.zig");
     _ = @import("file_output.zig");
     _ = @import("options.zig");
+    _ = @import("patterns.zig");
     _ = @import("parallel.zig");
     _ = @import("stdout_identity.zig");
 }
