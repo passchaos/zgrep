@@ -333,14 +333,20 @@ pub const Matcher = struct {
     /// lines. Searchers can use this to skip lines without a literal match.
     pub fn canSearchWhole(self: *const Matcher, terminator: u8) bool {
         if (self.options.word or self.options.whole_line) return false;
-        for (self.entries) |entry| {
-            switch (entry) {
+        for (self.entries) |*entry| {
+            switch (entry.*) {
                 .literal => |value| if (!self.safeLiteral(value.needle, terminator)) return false,
                 .regular => |value| {
                     if (value.source_literal orelse value.regex.program.literal orelse value.regex.program.caseless_literal) |literal| {
                         if (!self.safeLiteral(literal, terminator)) return false;
                     } else if (value.regex.program.literal_set orelse value.regex.program.caseless_literal_set) |literals| {
                         for (literals) |literal| if (!self.safeLiteral(literal, terminator)) return false;
+                    } else if (value.regex.program.literal_prefix) |prefix| {
+                        // Prefix candidates can scan the whole buffer when the
+                        // prefix is line-safe and the program cannot consume a
+                        // terminator; otherwise each line needs its own context.
+                        if (!self.safeLiteral(prefix, terminator)) return false;
+                        if (entryCanMatchTerminator(entry, terminator)) return false;
                     } else return false;
                 },
             }
@@ -492,16 +498,21 @@ pub const Matcher = struct {
         // Whole-line configuration adds HIR line anchors even when the
         // pattern collection is empty. Keep their context like source anchors.
         if (self.options.whole_line and (terminator == '\n' or (self.options.crlf and terminator == '\r'))) return true;
-        for (self.entries) |entry| switch (entry) {
-            .literal => |literal| {
-                if (std.mem.indexOfScalar(u8, literal.needle, terminator) != null) return true;
-            },
+        for (self.entries) |*entry| {
+            if (entryCanMatchTerminator(entry, terminator)) return true;
+        }
+        return false;
+    }
+
+    fn entryCanMatchTerminator(entry: *const Entry, terminator: u8) bool {
+        return switch (entry.*) {
+            .literal => |literal| std.mem.indexOfScalar(u8, literal.needle, terminator) != null,
             .regular => |regular| {
                 // Match Rust's non-matching-byte strategy metadata, while
                 // keeping generated word guards distinct from source anchors.
                 if ((terminator == '\n' and regular.source_anchor) or (terminator == '\r' and regular.source_crlf_anchor)) return true;
                 if (regular.source_literal) |literal| {
-                    if (literal.len == 0) continue;
+                    if (literal.len == 0) return false;
                 }
                 if (regular.byte_mask) |mask| {
                     if (mask[terminator >> 6] & (@as(u64, 1) << @intCast(terminator & 63)) != 0) return true;
@@ -529,9 +540,9 @@ pub const Matcher = struct {
                         else => {},
                     }
                 }
+                return false;
             },
         };
-        return false;
     }
 
     pub fn multilineWithMatcher(self: *const Matcher, terminator: u8) bool {
@@ -1237,6 +1248,21 @@ test "fixed strings automatic literal path and buffer eligibility" {
     var folded = try Matcher.init(std.testing.allocator, &.{"foo"}, .{ .case_insensitive = true });
     defer folded.deinit();
     try std.testing.expect(folded.canSearchWhole('\n'));
+}
+
+test "regular literal prefixes allow whole-buffer scans" {
+    var digits = try Matcher.init(std.testing.allocator, &.{"needle[0-9]+"}, .{});
+    defer digits.deinit();
+    try std.testing.expect(digits.canSearchWhole('\n'));
+    var space = try Matcher.init(std.testing.allocator, &.{"foo\\s+"}, .{});
+    defer space.deinit();
+    try std.testing.expect(!space.canSearchWhole('\n'));
+    var start_anchor = try Matcher.init(std.testing.allocator, &.{"^foo"}, .{});
+    defer start_anchor.deinit();
+    try std.testing.expect(!start_anchor.canSearchWhole('\n'));
+    var end_anchor = try Matcher.init(std.testing.allocator, &.{"foo$"}, .{});
+    defer end_anchor.deinit();
+    try std.testing.expect(!end_anchor.canSearchWhole('\n'));
 }
 
 test "Unicode classes match Rust word digits and whitespace" {
