@@ -62,7 +62,7 @@ pub fn hasRequiredLiteralPath(allocator: std.mem.Allocator, program: regexz.Prog
             .literal_rune => |literal| graph.literal(literal.next, run, literal.value >= 128),
             .consume => |consume| {
                 if (consume.set.ranges.len == 1 and consume.set.ranges[0].first == consume.set.ranges[0].last)
-                    graph.literal(consume.next, run, consume.set.ranges[0].first >= 128)
+                    graph.literal(consume.next, run, !consume.byte_mode and consume.set.ranges[0].first >= 128)
                 else
                     graph.add(consume.next, 0);
             },
@@ -76,7 +76,7 @@ pub fn hasRequiredLiteralPath(allocator: std.mem.Allocator, program: regexz.Prog
                 graph.add(value.no, run);
             },
             // Inspection children do not contribute main-match literals.
-            inline .save, .assertion, .lookahead, .lookaround, .skip, .mark, .callout, .reset_captures, .script_run_check, .scan_substring, .lookbehind_non_atomic, .lookbehind_accept => |value| graph.add(value.next, run),
+            inline .save, .assertion, .native_assertion, .lookahead, .lookaround, .skip, .mark, .callout, .reset_captures, .script_run_check, .scan_substring, .lookbehind_non_atomic, .lookbehind_accept => |value| graph.add(value.next, run),
             .prune, .commit, .then, .auto_callout => |next| graph.add(next, run),
             // These consumers have no fixed literal guarantee. Treat atomic
             // children conservatively as a barrier rather than counting their
@@ -127,7 +127,7 @@ pub fn mainInstructions(allocator: std.mem.Allocator, program: regexz.Program) !
                 graph.add(value.yes);
                 graph.add(value.no);
             },
-            inline .literal_byte, .literal_rune, .consume, .star, .save, .assertion, .lookahead, .backref, .lookaround, .skip, .mark, .callout, .reset_captures, .restore_pos, .script_run_check, .string_property, .scan_substring, .lookbehind_non_atomic, .lookbehind_accept => |value| graph.add(value.next),
+            inline .literal_byte, .literal_rune, .consume, .star, .save, .assertion, .native_assertion, .lookahead, .backref, .lookaround, .skip, .mark, .callout, .reset_captures, .restore_pos, .script_run_check, .string_property, .scan_substring, .lookbehind_non_atomic, .lookbehind_accept => |value| graph.add(value.next),
             .byte, .grapheme, .reset_start, .prune, .commit, .then, .auto_callout => |next| graph.add(next),
             .accept, .sub_accept, .fail, .accept_verb, .ret, .lookbehind_next => {},
         }
@@ -383,6 +383,7 @@ fn invalidateDerived(program: *regexz.Program, extended: bool) void {
         .accept = old.accept,
         .capture_count = old.capture_count,
         .extra_slots = old.extra_slots,
+        .linear_bytes = old.linear_bytes,
         .extended = extended,
         .no_start_opt = true,
         .newline = old.newline,

@@ -9,10 +9,13 @@ const names_mod = @import("regex/names.zig");
 const unicode_flags = @import("regex/unicode_flags.zig");
 const rust_syntax = @import("regex/rust_syntax.zig");
 const metadata = @import("regex/metadata.zig");
+const bridge_mod = @import("regex/bridge.zig");
 test {
     _ = @import("regex/word_byte_tests.zig");
     _ = rust_syntax;
     _ = @import("regex/flag_tests.zig");
+    _ = @import("regex/bridge_flag_tests.zig");
+    _ = bridge_mod;
 }
 
 pub const Options = struct {
@@ -149,8 +152,9 @@ pub const Matcher = struct {
             switch (self.entries[index]) {
                 .literal => {},
                 .regular => |*regular| {
+                    if (regular.regex.program.linear_bytes) self.line_match_reusable = false;
                     for (regular.regex.program.instructions) |instruction| switch (instruction) {
-                        .assertion, .lookahead, .lookaround, .conditional_assert => self.line_match_reusable = false,
+                        .assertion, .native_assertion, .lookahead, .lookaround, .conditional_assert => self.line_match_reusable = false,
                         else => {},
                     };
                     regular.group_offset = self.explicit_capture_count;
@@ -551,136 +555,71 @@ pub const Matcher = struct {
         defer if (escaped) |bytes| self.allocator.free(bytes);
         var mapped_names = try names_mod.lower(self.allocator, escaped orelse pattern);
         defer mapped_names.deinit(self.allocator);
-        var lowered_flags: ?unicode_flags.Lowered = null;
-        const lowered = if (unicode_flags.needs(mapped_names.source, self.options.unicode)) blk: {
-            lowered_flags = try unicode_flags.lower(self.allocator, mapped_names.source, .{ .unicode = self.options.unicode, .insensitive = insensitive, .dotall = self.options.dotall, .crlf = self.options.crlf, .multiline = true, .terminator = if (self.options.multiline) '\n' else self.options.terminator });
-            break :blk lowered_flags.?.bytes;
-        } else try lowerPattern(self.allocator, mapped_names.source, self.options);
-        defer if (lowered_flags) |*flags| flags.deinit(self.allocator) else self.allocator.free(lowered);
-        const byte_mode = if (lowered_flags) |flags| flags.byte_mode else false;
-        const ascii_assertions = if (byte_mode) try lowerAsciiAssertions(self.allocator, lowered) else null;
-        defer if (ascii_assertions) |bytes| self.allocator.free(bytes);
-        const word = self.options.word and !self.options.whole_line;
-        var source: std.ArrayList(u8) = .empty;
+        var lowered = try unicode_flags.lowerBridged(self.allocator, mapped_names.source, .{
+            .unicode = self.options.unicode,
+            .insensitive = insensitive,
+            .dotall = self.options.dotall,
+            .crlf = self.options.crlf,
+            .multiline = true,
+            .terminator = if (self.options.multiline) '\n' else self.options.terminator,
+        });
+        defer lowered.deinit(self.allocator);
+        const native = lowered.byte_mode or lowered.atoms.len != 0 or self.options.word or self.options.whole_line;
+        var source = try bridge_mod.init(self.allocator, lowered, .{
+            .insensitive = insensitive,
+            .word = self.options.word,
+            .whole_line = self.options.whole_line,
+            .unicode = self.options.unicode,
+            .crlf = self.options.crlf,
+            .terminator = if (self.options.multiline) '\n' else self.options.terminator,
+        });
         defer source.deinit(self.allocator);
-        // Rust's CRLF mode recognizes CR, LF and CRLF as line breaks and
-        // never places an anchor between the bytes of a CRLF pair.
-        if (self.options.crlf) try source.appendSlice(self.allocator, "(*ANYCRLF)");
-        if (!self.options.crlf and !self.options.multiline and self.options.terminator == 0) try source.appendSlice(self.allocator, "(*NUL)");
-        if (!self.options.crlf and !self.options.multiline and self.options.terminator == '\r') try source.appendSlice(self.allocator, "(*CR)");
-        // Like grep/rg, anchors always refer to lines. `multiline` controls
-        // how the searcher supplies input, independently of regex flags.
-        try source.appendSlice(self.allocator, "(?m)");
-        if (insensitive) try source.appendSlice(self.allocator, if (self.options.unicode or lowered_flags != null) "(?i)" else "(?ir)");
-        if (self.options.dotall) try source.appendSlice(self.allocator, "(?s)");
-        if (byte_mode) try source.appendSlice(self.allocator, "\\G(*COMMIT)(?:\\C)*?\\K(?:");
-        if (self.options.whole_line) try source.appendSlice(self.allocator, "^(?:");
-        if (word) {
-            if (byte_mode and self.options.unicode) try appendWordBefore(self.allocator, &source);
-            try source.appendSlice(self.allocator, if (self.options.unicode) "(?<!" ++ word_class ++ ")(?:" else "(?<![A-Za-z0-9_])(?:");
-        }
-        try source.appendSlice(self.allocator, ascii_assertions orelse lowered);
-        if (word) try source.appendSlice(self.allocator, if (self.options.unicode) ")(?!" ++ word_class ++ ")" else ")(?![A-Za-z0-9_])");
-        // A Unicode body can also backtrack from a consuming branch to an
-        // empty branch before malformed input. Reject its invalid right
-        // neighbour in the VM so accepts does not skip that same-start retry.
-        if (word and self.options.unicode) try source.appendSlice(self.allocator, unicode_flags.scalar_after);
-        if (self.options.whole_line) try source.appendSlice(self.allocator, ")$");
-        if (byte_mode) try source.appendSlice(self.allocator, ")");
-        var regex = try regexz.Regex.init(self.allocator, source.items, .{ .unicode_perl_classes = self.options.unicode or lowered_flags != null, .dollar_endonly = true });
+        const ban = metadata.lineBan(self.options);
+        const config: regexz.source_bridge.Config = .{
+            .line_ban = if (self.options.multiline) null else .{ .first = ban.first, .second = ban.second },
+            .banned_byte = self.options.banned_byte,
+        };
+        const limits = bridge_mod.compileLimits(native);
+        var regex = if (native)
+            try regexz.Regex.initBridged(self.allocator, source.bridge(config), limits)
+        else
+            try regexz.Regex.init(self.allocator, source.bytes, limits);
         errdefer regex.deinit();
+        if (native and (!regex.program.linear_bytes or regex.program.extended)) return error.UnsupportedRegexFeature;
         try mapped_names.restore(&regex);
-        const cached_required_literal = metadata.hasRequiredLiteral(regex.program, byte_mode);
-        const nonempty_start = !regex.program.first.empty;
-        const metadata_limit = if (lowered_flags) |flags| try flags.patch(&regex) else regex.program.instructions.len;
-        var metadata_main = if (regex.program.extended) try metadata.mainInstructions(self.allocator, regex.program) else null;
+        const metadata_limit = regex.program.instructions.len;
+        const metadata_main = if (!native and regex.program.extended) try metadata.mainInstructions(self.allocator, regex.program) else null;
         errdefer if (metadata_main) |main| self.allocator.free(main);
-        if (self.options.banned_byte) |byte| try metadata.checkBannedByte(self.allocator, regex.program, metadata_main, byte);
-        var byte_mask: ?[4]u64 = if (byte_mode) lowered_flags.?.byte_mask else null;
-        if (!self.options.multiline) {
-            try metadata.checkLineTerminator(self.allocator, regex.program, metadata_main, self.options);
-            try metadata.stripLineTerminator(&regex, metadata_main, metadata_limit, self.options);
-            if (byte_mask) |*mask| metadata.stripByteMask(mask, self.options);
-        }
-        if (byte_mode and word and self.options.unicode and nonempty_start)
-            _ = try metadata.addAsciiStartGuard(&regex, metadata_main, metadata_limit, byte_mask.?);
-        if (metadata_main) |main| {
-            if (main.len != regex.program.instructions.len) {
-                const rebuilt = try metadata.mainInstructions(self.allocator, regex.program);
-                self.allocator.free(main);
-                metadata_main = rebuilt;
+        if (!native) {
+            if (self.options.banned_byte) |byte| try metadata.checkBannedByte(self.allocator, regex.program, metadata_main, byte);
+            if (!self.options.multiline) {
+                try metadata.checkLineTerminator(self.allocator, regex.program, metadata_main, self.options);
+                try metadata.stripLineTerminator(&regex, metadata_main, metadata_limit, self.options);
             }
-        }
-        const has_required_literal = cached_required_literal or
-            (word and self.options.unicode and try metadata.hasRequiredLiteralPath(self.allocator, regex.program));
-        if (regex.program.ucp_word != null) {
-            if (self.word_set == null) self.word_set = try makeWordSet(self.allocator);
-            regex.program.ucp_word = self.word_set;
-        }
+            if (regex.program.ucp_word != null) {
+                if (self.word_set == null) self.word_set = try makeWordSet(self.allocator);
+                regex.program.ucp_word = self.word_set;
+            }
+        } else std.debug.assert(regex.program.ucp_word == null);
+        const has_required_literal = metadata.hasRequiredLiteral(regex.program, false) or
+            ((self.options.word and !self.options.whole_line and self.options.unicode) and try metadata.hasRequiredLiteralPath(self.allocator, regex.program));
         const source_literal = if (self.options.fixed_strings or plainLiteral(pattern)) try self.allocator.dupe(u8, pattern) else null;
         errdefer if (source_literal) |bytes| self.allocator.free(bytes);
         const captures = try regexz.Captures.init(self.allocator, regex.program);
-        return .{ .regex = regex, .captures = captures, .source_literal = source_literal, .allows_byte_matches = byte_mode, .byte_mask = byte_mask, .metadata_instruction_limit = metadata_limit, .metadata_main = metadata_main, .source_anchor = inspected.has_anchors, .source_crlf_anchor = inspected.has_crlf_anchors, .source_absolute_anchor = inspected.has_absolute_anchors, .has_required_literal = has_required_literal };
+        return .{
+            .regex = regex,
+            .captures = captures,
+            .source_literal = source_literal,
+            .allows_byte_matches = lowered.byte_mode,
+            .metadata_instruction_limit = metadata_limit,
+            .metadata_main = metadata_main,
+            .source_anchor = inspected.has_anchors,
+            .source_crlf_anchor = inspected.has_crlf_anchors,
+            .source_absolute_anchor = inspected.has_absolute_anchors,
+            .has_required_literal = has_required_literal,
+        };
     }
 };
-
-/// Match regex-automata's bounded reverse UTF-8 decoder, including its valid
-/// scalar followed by continuation bytes. The total preceding width cannot
-/// exceed four bytes. Keeping this in the VM preserves same-start retries.
-fn appendWordBefore(allocator: std.mem.Allocator, source: *std.ArrayList(u8)) !void {
-    try source.appendSlice(allocator, "(?:(?<=" ++ nonword_class ++ ")");
-    const widths = [_][]const u8{ "[\\x{0}-\\x{7F}]", "[\\x{80}-\\x{7FF}]", "[\\x{800}-\\x{FFFF}]" };
-    for (widths, 1..) |range, width| {
-        try source.appendSlice(allocator, "|(?<=[" ++ nonword_class ++ "&&");
-        try source.appendSlice(allocator, range);
-        try source.appendSlice(allocator, "]");
-        try appendContinuation(allocator, source);
-        // Factor the byte atom once per scalar width. A marker range cannot
-        // use VM.consume, which decodes UTF-8 instead of comparing raw bytes.
-        var repeat: [12]u8 = undefined;
-        try source.appendSlice(allocator, try std.fmt.bufPrint(&repeat, "{{1,{d}}})", .{4 - width}));
-    }
-    try source.appendSlice(allocator, "|\\A)");
-}
-
-/// Reuse unicode_flags.patch's provenance tag for a generated byte atom.
-/// This inspection atom is deliberately absent from the body's byte_mask.
-fn appendContinuation(allocator: std.mem.Allocator, source: *std.ArrayList(u8)) !void {
-    try source.appendSlice(allocator, "(?>(?=)(?:");
-    for (0x80..0xc0) |byte| {
-        if (byte != 0x80) try source.append(allocator, '|');
-        var buffer: [20]u8 = undefined;
-        try source.appendSlice(allocator, try std.fmt.bufPrint(&buffer, "\\x{{{x}}}", .{0xf0000 + byte}));
-    }
-    try source.appendSlice(allocator, "))");
-}
-
-/// regexz's ASCII boundary uses decoded previous_rune. Rust's ASCII boundary
-/// compares adjacent bytes, so a continuation byte after 'o' is a non-word
-/// neighbour. ASCII class lookarounds check the exact byte position instead.
-fn lowerAsciiAssertions(allocator: std.mem.Allocator, source: []const u8) !?[]u8 {
-    const boundary = "(?aW:\\b)";
-    const nonboundary = "(?aW:\\B)";
-    if (std.mem.indexOf(u8, source, boundary) == null and std.mem.indexOf(u8, source, nonboundary) == null) return null;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var at: usize = 0;
-    var class_depth: usize = 0;
-    while (at < source.len) {
-        if (class_depth == 0 and (std.mem.startsWith(u8, source[at..], boundary) or std.mem.startsWith(u8, source[at..], nonboundary))) {
-            try out.appendSlice(allocator, if (source[at + 6] == 'b') "(?:(?<![A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<=[A-Za-z0-9_])(?![A-Za-z0-9_]))" else "(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))");
-            at += boundary.len;
-            continue;
-        }
-        const byte = source[at];
-        const length: usize = if (byte == '\\' and at + 1 < source.len) 2 else 1;
-        if (byte == '[') class_depth += 1;
-        if (byte == ']' and class_depth != 0) class_depth -= 1;
-        try out.appendSlice(allocator, source[at..][0..length]);
-        at += length;
-    }
-    return try out.toOwnedSlice(allocator);
-}
 
 fn plainLiteral(pattern: []const u8) bool {
     return std.mem.indexOfAny(u8, pattern, "\\.+*?()|[]{}^$") == null;
@@ -790,56 +729,6 @@ test "literal cursors retain future positions within one input and reset on rewi
     for (0..unicode_input.len + 2) |from|
         try std.testing.expectEqual(try regular.find(unicode_input, from), try unicode_cursor.next(from));
     try std.testing.expectEqual(try regular.find(unicode_input, 0), try unicode_cursor.next(0));
-}
-
-fn lowerPattern(allocator: std.mem.Allocator, pattern: []const u8, options: Options) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var index: usize = 0;
-    var quoted = false;
-    var class_depth: usize = 0;
-    while (index < pattern.len) {
-        const byte = pattern[index];
-        if (byte == '\\' and index + 1 < pattern.len) {
-            const escaped = pattern[index + 1];
-            if (!quoted and (escaped == 'u' or escaped == 'U')) {
-                var end = index + 2;
-                const scalar = escapedScalar(pattern, &end, escaped) orelse return error.InvalidRegex;
-                var buffer: [16]u8 = undefined;
-                const replacement = std.fmt.bufPrint(&buffer, "\\x{{{x}}}", .{scalar}) catch unreachable;
-                try out.appendSlice(allocator, replacement);
-                index = end;
-                continue;
-            }
-            if (!quoted and escaped == 'Q') quoted = true else if (quoted and escaped == 'E') quoted = false else if (!quoted and options.unicode and (escaped == 'w' or escaped == 'W')) {
-                try out.appendSlice(allocator, if (escaped == 'w') word_class else nonword_class);
-                index += 2;
-                continue;
-            }
-            try out.appendSlice(allocator, pattern[index..][0..2]);
-            index += 2;
-            continue;
-        }
-        if (!quoted) {
-            if (byte == '[') class_depth += 1;
-            if (byte == ']' and class_depth != 0) class_depth -= 1;
-            if (byte == '.' and class_depth == 0 and !options.unicode) {
-                try out.appendSlice(allocator, if (options.dotall) "\\C" else if (options.crlf) "(?![\\r\\n])\\C" else "(?!\\n)\\C");
-                index += 1;
-                continue;
-            }
-            if (byte == '.' and class_depth == 0 and options.unicode and !options.multiline and options.terminator == 0) {
-                // NUL line mode strips NUL in addition to the ordinary LF
-                // dot exclusion; regexz's (*NUL) alone would permit LF.
-                try out.appendSlice(allocator, if (options.dotall) "[^\\x00]" else "[^\\n\\x00]");
-                index += 1;
-                continue;
-            }
-        }
-        try out.append(allocator, byte);
-        index += 1;
-    }
-    return out.toOwnedSlice(allocator);
 }
 
 fn makeWordSet(allocator: std.mem.Allocator) !regexz.model.Set {
@@ -1259,35 +1148,17 @@ test "capture names are owned by compiled patterns and duplicates across pattern
     try std.testing.expectEqualStrings("b", participating.namedGroup("right").?);
 }
 
-test "findCaptures executes a winning VM search once" {
-    const Counter = struct {
-        calls: usize = 0,
-        fn call(context: ?*anyopaque, _: regexz.CalloutSpec, _: usize) regexz.CalloutAction {
-            const self: *@This() = @ptrCast(@alignCast(context.?));
-            self.calls += 1;
-            return .proceed;
-        }
-    };
+test "findCaptures executes a winning native search without a budget VM" {
     var matcher = try Matcher.init(std.testing.allocator, &.{"\\A(?-u:(?P<value>a+))"}, .{});
     defer matcher.deinit();
-    // Instrument the generated scan prefix, keeping the public pattern valid
-    // Rust syntax. Each VM search traverses this instruction exactly once.
-    const instructions = @constCast(matcher.entries[0].regular.regex.program.instructions);
-    matcher.entries[0].regular.regex.program.callouts = &.{.{ .number = 1 }};
-    var instrumented = false;
-    for (instructions) |*instruction| {
-        if (instruction.* != .commit) continue;
-        const next = instruction.commit;
-        instruction.* = .{ .callout = .{ .id = 0, .next = next } };
-        instrumented = true;
-        break;
-    }
-    try std.testing.expect(instrumented);
-    var counter: Counter = .{};
-    matcher.entries[0].regular.regex.limits.callout = .{ .context = &counter, .function = Counter.call };
+    const regex = &matcher.entries[0].regular.regex;
+    try std.testing.expect(regex.program.linear_bytes and !regex.program.extended);
+    regex.limits.max_execution_steps = 1;
+    regex.limits.max_backtrack_choices = 1;
     const matched = (try matcher.findCaptures("aaa", 0)).?;
     try std.testing.expectEqualStrings("aaa", matched.namedGroup("value").?);
-    try std.testing.expectEqual(@as(usize, 1), counter.calls);
+    try std.testing.expect(regex.replace_workspace.?.pike_workspace != null);
+    try std.testing.expect(regex.replace_workspace.?.backtrack_workspace == null);
 }
 
 fn capturesAllocationScenario(allocator: std.mem.Allocator) !void {

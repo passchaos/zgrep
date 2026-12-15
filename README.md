@@ -69,6 +69,8 @@ pub fn main(init: std.process.Init) !void {
 | `cli/` | 参数、输出接线与错误报告 |
 | `tools/` | 与 ripgrep 的差分和交替顺序性能基准 |
 
-当前 Debug/ReleaseFast 各通过 322 项库单测与24项CLI单测，共享regexz的44项受影响测试两级通过。Rust正则新矩阵2096/2096、模式来源244/244、核心搜索2093/2093、并行输出1056/1056、动态目录2512/2512、stdout身份536/536、编码900/900、输入内存15/15全部通过。局部字节模式与Unicode外层词匹配、Rust flags/POSIX/源语法、stdin模式有序展开，以及完整匹配上下文与EOF计数已对齐本轮RG16语料。固定CPU4、32MiB、每组5进程×7内层样本的九项纯搜索基准均领先Rust参考1.46–2.70倍；CPU4–7、七次三组轮换的20组目录/真实源码基准领先rg1.03–2.16倍，对604d1c3仍有14个约0.015–12.697%的负样本，全部保留。见[本轮验收](docs/evidence/rust-pattern-validation.md)。Windows/macOS编译链接通过，runtime证据为Linux；一般正则大输入、更多语法/ignore边界、规则密集性能、冷缓存和其他平台runtime继续推进，整体目标保持active。此前[身份过滤验收](docs/evidence/stdout-identity-validation.md)、目录1MiB/16384文件门禁和30b118b纯搜索数据保留为对应版本证据。
+当前 Debug/ReleaseFast 各通过 334 项库单测与 27 项 CLI 单测，共享 regexz 各通过 503 项单测。最终冻结版本通过 2096 项正则、596 项大输入、2093 项核心搜索、244 项模式来源、1056 项并行输出、2512 项动态目录、536 项 stdout 身份与 900 项编码差分，共 10033 项，零失败。大输入保留完整 1/4 MiB 与全部计数，覆盖混合 byte/Unicode、captures、嵌套 greedy/lazy/nullable 与非法 UTF-8。原生字节正则复用 regexz 的 UTF-8 自动机和 ordered Pike 捕获；重复类共享展开，编译前核算有界 IR 成本，普通正则的重复 fallback 和 lazy DFA 成本也已修复。Windows/macOS 编译链接通过，runtime 证据来自 Linux。见 [原生正则验收](docs/evidence/native-regex-validation.md)。
+
+[单模式启动优化](docs/evidence/single-source-startup.md) 单独保留其版本与全部正负样本。此前九项纯搜索与 20 组目录性能属于 [Rust pattern 阶段](docs/evidence/rust-pattern-validation.md)，对应的 14 个目录负样本继续保留。一般正则性能、Rust 编译限制适配、复杂 ignore、冷缓存及其他平台 runtime 继续推进，整体目标保持 active。
 
 此前输出结论见 [输出与捕获验证](docs/evidence/printer-validation.md)；[编码与工作区验证](docs/evidence/encoding-validation.md)、[过滤阶段](docs/evidence/filters-validation.md)、[流式阶段](docs/evidence/stream-validation.md) 和 [初版基线](docs/evidence/validation.md) 保留其各自版本和语料证据。功能矩阵和测试范围见 [docs/parity.md](docs/parity.md)，完整目标及剩余工作见 [docs/roadmap.md](docs/roadmap.md)。当前不承诺完整的 ripgrep 参数兼容、所有正则语义或所有场景都更快。

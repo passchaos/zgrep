@@ -84,6 +84,26 @@ pub const Lowered = struct {
     }
 };
 
+/// Normalized parser source plus typed atoms. Spans address bytes in this
+/// source, after scope/class rewriting, and borrow no input pattern storage.
+/// The compiler owns its resulting program; this adapter owns only these two
+/// slices. Consumption bans belong to SourceBridge's semantic AST config.
+pub const Bridged = struct {
+    bytes: []u8,
+    atoms: []regexz.AtomSpan,
+    byte_mode: bool,
+    byte_mask: Mask,
+
+    pub fn deinit(self: *Bridged, allocator: std.mem.Allocator) void {
+        allocator.free(self.bytes);
+        allocator.free(self.atoms);
+    }
+
+    pub fn bridge(self: Bridged, config: regexz.source_bridge.Config) regexz.SourceBridge {
+        return .{ .source = self.bytes, .atoms = self.atoms, .config = config };
+    }
+};
+
 pub fn needs(pattern: []const u8, unicode: bool) bool {
     if (!unicode) return true;
     var at: usize = 0;
@@ -114,10 +134,37 @@ pub fn lower(allocator: std.mem.Allocator, pattern: []const u8, options: Options
     return .{ .bytes = try engine.out.toOwnedSlice(allocator), .byte_mode = engine.byte_mode, .byte_mask = engine.byte_mask };
 }
 
+/// Reuse the legacy flag/class scanner while emitting native linear atoms.
+/// CLI wrappers and capture-name rewriting are supplied by the caller; any
+/// added source prefix must shift the returned spans by its byte length.
+pub fn lowerBridged(allocator: std.mem.Allocator, pattern: []const u8, options: Options) !Bridged {
+    var engine: Lowerer = .{
+        .allocator = allocator,
+        .pattern = pattern,
+        .state = .{ .unicode = options.unicode, .insensitive = options.insensitive, .dotall = options.dotall, .crlf = options.crlf, .multiline = options.multiline },
+        .terminator = options.terminator,
+        .bridge_mode = true,
+    };
+    errdefer engine.out.deinit(allocator);
+    errdefer engine.atoms.deinit(allocator);
+    try engine.run();
+    if (engine.extended_groups) return error.UnsupportedRegexFeature;
+    const bytes = try engine.out.toOwnedSlice(allocator);
+    errdefer allocator.free(bytes);
+    return .{
+        .bytes = bytes,
+        .atoms = try engine.atoms.toOwnedSlice(allocator),
+        .byte_mode = engine.byte_mode,
+        .byte_mask = engine.byte_mask,
+    };
+}
+
 const Lowerer = struct {
     allocator: std.mem.Allocator,
     pattern: []const u8,
     out: std.ArrayList(u8) = .empty,
+    bridge_mode: bool = false,
+    atoms: std.ArrayList(regexz.AtomSpan) = .empty,
     state: State,
     terminator: u8,
     stack: [64]State = undefined,
@@ -128,6 +175,16 @@ const Lowerer = struct {
 
     fn append(self: *Lowerer, text: []const u8) !void {
         try self.out.appendSlice(self.allocator, text);
+    }
+    fn native(self: *Lowerer, atom: regexz.model.NativeAtom) !void {
+        const start = self.out.items.len;
+        // A parser-safe complete atom outside classes; its meaning comes
+        // solely from the exact span, not from any special Unicode marker.
+        try self.append(".");
+        try self.atoms.append(self.allocator, .{ .start = start, .end = self.out.items.len, .atom = atom });
+    }
+    fn assertion(self: *Lowerer, kind: regexz.native_types.Kind) !void {
+        try self.native(.{ .assertion = .{ .kind = kind, .terminator = self.terminator } });
     }
     fn push(self: *Lowerer) !void {
         if (self.depth == self.stack.len) return error.RegexLimitExceeded;
@@ -317,6 +374,14 @@ const Lowerer = struct {
     }
 
     fn anchor(self: *Lowerer, byte: u8) !void {
+        if (self.bridge_mode) {
+            return self.assertion(if (!self.state.multiline)
+                (if (byte == '^') .start_text else .end_text)
+            else if (self.state.crlf)
+                (if (byte == '^') .start_crlf else .end_crlf)
+            else
+                (if (byte == '^') .start_line else .end_line));
+        }
         if (!self.state.multiline) return self.append(if (byte == '^') "\\A" else "\\z");
         if (self.state.crlf) {
             // CR, LF and CRLF are line breaks, with no position between
@@ -404,6 +469,13 @@ const Lowerer = struct {
             return;
         }
         if (escape_byte == 'b' or escape_byte == 'B') {
+            if (self.bridge_mode) {
+                if (!self.state.unicode) self.byte_mode = true;
+                return self.assertion(if (self.state.unicode)
+                    (if (escape_byte == 'b') .word_boundary_unicode else .not_word_boundary_unicode)
+                else
+                    (if (escape_byte == 'b') .word_boundary_ascii else .not_word_boundary_ascii));
+            }
             if (!self.state.unicode) {
                 self.byte_mode = true;
                 try self.append(if (escape_byte == 'b') "(?aW:\\b)" else "(?aW:\\B)");
@@ -440,7 +512,10 @@ const Lowerer = struct {
         }
         // Text assertions are independent of Unicode mode. Treating these
         // letters as byte literals rejected valid mixed/byte expressions.
-        if (escape_byte == 'A' or escape_byte == 'z') return self.append(self.pattern[begin..at.*]);
+        if (escape_byte == 'A' or escape_byte == 'z') {
+            if (self.bridge_mode) return self.assertion(if (escape_byte == 'A') .start_text else .end_text);
+            return self.append(self.pattern[begin..at.*]);
+        }
         if (std.ascii.isDigit(escape_byte) or std.mem.indexOfScalar(u8, "CKgkNRX", escape_byte) != null) return error.UnsupportedRegexFeature;
         if (!self.state.unicode) {
             const value: u8 = switch (escape_byte) {
@@ -480,9 +555,13 @@ const Lowerer = struct {
             }
         };
         self.byte_mode = true;
+        var mask: Mask = @splat(0);
         for (allowed, 0..) |present, byte| if (present) {
-            self.byte_mask[byte >> 6] |= @as(u64, 1) << @intCast(byte & 63);
+            const bit = @as(u64, 1) << @intCast(byte & 63);
+            mask[byte >> 6] |= bit;
+            self.byte_mask[byte >> 6] |= bit;
         };
+        if (self.bridge_mode) return self.native(.{ .byte_set = mask });
         const all_high = for (allowed[128..]) |present| {
             if (!present) break false;
         } else true;

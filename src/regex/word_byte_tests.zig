@@ -687,3 +687,32 @@ test "byte Unicode words release compilation capture VM and searcher storage on 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationScenario, .{});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, rejectedAllocationScenario, .{});
 }
+
+test "byte Unicode repeated classes use a bounded native program budget and preserve global captures" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{
+        "(?-u:(?u-i:(\\w)))",
+        "(?:((?:\\p{L}){1,3})){1,3}",
+    }, .{ .word = true, .multiline = true });
+    defer matcher.deinit();
+    const input = "_ foo ab -2\n";
+    for ([_]struct { from: usize, span: Span, pattern: usize, group: usize, value: []const u8 }{
+        .{ .from = 0, .span = .{ .start = 0, .end = 1 }, .pattern = 0, .group = 1, .value = "_" },
+        .{ .from = 1, .span = .{ .start = 2, .end = 5 }, .pattern = 1, .group = 2, .value = "foo" },
+        .{ .from = 5, .span = .{ .start = 6, .end = 8 }, .pattern = 1, .group = 2, .value = "ab" },
+        .{ .from = 8, .span = .{ .start = 10, .end = 11 }, .pattern = 0, .group = 1, .value = "2" },
+    }) |case| {
+        const found = (try matcher.findCaptures(input, case.from)).?;
+        try std.testing.expectEqual(case.span, found.span);
+        try std.testing.expectEqual(case.pattern, found.pattern_index);
+        try std.testing.expectEqualStrings(case.value, found.group(case.group).?);
+        try std.testing.expect(found.group(if (case.group == 1) 2 else 1) == null);
+    }
+    try std.testing.expect((try matcher.find(input, input.len)) == null);
+}
+
+test "byte Unicode whole line compiles repeated complements before rejecting an impossible text anchor" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"(?:\\W){1,3}\\z(?u-i:(\\w))"}, .{ .whole_line = true });
+    defer matcher.deinit();
+    try std.testing.expect((try matcher.find("\xff\xee\x80\x80foo foo\xee\x80\x80\x80\nfoo\xff", 0)) == null);
+    try std.testing.expect((try matcher.findCaptures(" !a", 0)) == null);
+}
