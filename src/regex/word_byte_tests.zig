@@ -716,3 +716,154 @@ test "byte Unicode whole line compiles repeated complements before rejecting an 
     try std.testing.expect((try matcher.find("\xff\xee\x80\x80foo foo\xee\x80\x80\x80\nfoo\xff", 0)) == null);
     try std.testing.expect((try matcher.findCaptures(" !a", 0)) == null);
 }
+
+test "byte Unicode fixed IR scan preserves global captures and multi-pattern cursor rollback" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{
+        "(?P<missing>absent)", "(?P<head>needle)(?P<digit>7)",
+        "(?u:(?P<cat>猫))",
+    }, .{});
+    defer matcher.deinit();
+    const input = "!!needle7 猫";
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 2, .end = 9 }), try matcher.find(input, 0));
+    const first = (try matcher.findCaptures(input, 0)).?;
+    try std.testing.expectEqual(@as(usize, 1), first.pattern_index);
+    try std.testing.expectEqualStrings("needle", first.group(2).?);
+    try std.testing.expectEqualStrings("7", first.group(3).?);
+    try std.testing.expect(first.group(1) == null and first.group(4) == null);
+    const later = (try matcher.findCaptures(input, 9)).?;
+    try std.testing.expectEqual(@as(usize, 2), later.pattern_index);
+    try std.testing.expectEqualStrings("猫", later.group(4).?);
+    try std.testing.expect(later.group(1) == null and later.group(2) == null and later.group(3) == null);
+    try std.testing.expectEqual(@as(usize, 4), matcher.captureCount());
+    var cursor = matcher.literalCursor(input).?;
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 2, .end = 9 }), try cursor.next(0));
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 10, .end = 13 }), try cursor.next(9));
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 2, .end = 9 }), try cursor.next(0));
+    try std.testing.expect(!matcher.canMatchTerminator('\n'));
+}
+
+test "byte Unicode fixed IR scan retains byte-prefix continuation spans and winner order" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{
+        "(?-u:(?P<lead>\\xC3))", "(?-u:(?P<tail>\\xA9))",
+        "(?u:(?P<whole>é))",
+    }, .{});
+    defer matcher.deinit();
+    const input = "é é";
+    const lead = (try matcher.findCaptures(input, 0)).?;
+    try std.testing.expectEqual(Span{ .start = 0, .end = 1 }, lead.span);
+    try std.testing.expectEqual(@as(usize, 0), lead.pattern_index);
+    try std.testing.expectEqualStrings("\xc3", lead.group(1).?);
+    try std.testing.expect(lead.group(2) == null and lead.group(3) == null);
+    const tail = (try matcher.findCaptures(input, 1)).?;
+    try std.testing.expectEqual(Span{ .start = 1, .end = 2 }, tail.span);
+    try std.testing.expectEqual(@as(usize, 1), tail.pattern_index);
+    try std.testing.expectEqualStrings("\xa9", tail.group(2).?);
+    try std.testing.expect(tail.group(1) == null and tail.group(3) == null);
+    var cursor = matcher.literalCursor(input).?;
+    for ([_]struct { from: usize, expected: Span }{
+        .{ .from = 0, .expected = .{ .start = 0, .end = 1 } },
+        .{ .from = 1, .expected = .{ .start = 1, .end = 2 } },
+        .{ .from = 2, .expected = .{ .start = 3, .end = 4 } },
+        .{ .from = 0, .expected = .{ .start = 0, .end = 1 } },
+    }) |case| {
+        try std.testing.expectEqualDeep(@as(?Span, case.expected), try cursor.next(case.from));
+        try std.testing.expectEqualDeep(@as(?Span, case.expected), try matcher.find(input, case.from));
+    }
+    var word = try Matcher.init(std.testing.allocator, &.{ "(?-u:(?P<short>\\xC3))", "(?u:(?P<long>é))" }, .{ .word = true });
+    defer word.deinit();
+    const whole = (try word.findCaptures("é", 0)).?;
+    try std.testing.expectEqual(@as(usize, 1), whole.pattern_index);
+    try std.testing.expectEqualStrings("é", whole.group(2).?);
+    try std.testing.expect(whole.group(1) == null);
+}
+
+test "byte Unicode fixed IR scan applies CLI word and whole-line wrappers before replay" {
+    var word = try Matcher.init(std.testing.allocator, &.{"(?u:(?P<cat>猫))"}, .{ .word = true });
+    defer word.deinit();
+    const found = (try word.findCaptures("猫猫 猫", 0)).?;
+    try std.testing.expectEqual(Span{ .start = 7, .end = 10 }, found.span);
+    try std.testing.expectEqualStrings("猫", found.namedGroup("cat").?);
+    var cursor = word.literalCursor("猫猫 猫").?;
+    try std.testing.expectEqualDeep(@as(?Span, found.span), try cursor.next(0));
+    try std.testing.expect((try cursor.next(10)) == null);
+    try std.testing.expectEqualDeep(@as(?Span, found.span), try cursor.next(0));
+    var bytes = try Matcher.init(std.testing.allocator, &.{"(?-u:(?P<byte>\\xFF))"}, .{ .word = true });
+    defer bytes.deinit();
+    const raw = (try bytes.findCaptures("\xffx \xff", 0)).?;
+    try std.testing.expectEqual(Span{ .start = 3, .end = 4 }, raw.span);
+    try std.testing.expectEqualStrings("\xff", raw.namedGroup("byte").?);
+    var line = try Matcher.init(std.testing.allocator, &.{"(?P<value>a)"}, .{ .whole_line = true });
+    defer line.deinit();
+    try std.testing.expect(line.literalCursor("\na\nab\n") != null);
+    const exact = (try line.findCaptures("\na\nab\n", 0)).?;
+    try std.testing.expectEqual(Span{ .start = 1, .end = 2 }, exact.span);
+    try std.testing.expectEqualStrings("a", exact.namedGroup("value").?);
+    try std.testing.expect((try line.find("\na\nab\n", 2)) == null);
+    try std.testing.expect(line.canMatchTerminator('\n'));
+}
+
+test "byte Unicode fixed IR scan refuses source assertions and variable native bodies" {
+    for ([_][]const u8{ "(?P<value>a)\\b", "(?P<value>a)\\z", "(?-u:(?P<value>a)\\b)" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect(matcher.literalCursor("a_") == null);
+        try std.testing.expect((try matcher.find("a_", 0)) == null);
+        try std.testing.expect((try matcher.findCaptures("a_", 0)) == null);
+    }
+    for ([_][]const u8{ "(?-u:(a)?)", "(?-u:a*)", "(?-u:a|b)", "(?-u:[a-z])" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect(matcher.literalCursor("a") == null);
+        try std.testing.expect((try matcher.find("a", 0)) != null);
+    }
+    var term = try Matcher.init(std.testing.allocator, &.{"(?P<term>\\n)"}, .{ .multiline = true });
+    defer term.deinit();
+    try std.testing.expect(term.canMatchTerminator('\n'));
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 0, .end = 1 }), try term.find("\n", 0));
+}
+
+test "byte Unicode fixed empty scan and zero-width plans report byte-offset empty guarantees" {
+    for ([_][]const u8{ "", "()", "(?-u:)" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect(matcher.matchesEmptyEverywhere());
+        try std.testing.expectEqualDeep(@as(?Span, .{ .start = 2, .end = 2 }), try matcher.find("aé猫", 2));
+    }
+    for ([_][]const u8{ "\\A|\\z", "(?u:\\B)", "a" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect(!matcher.matchesEmptyEverywhere());
+    }
+    var word = try Matcher.init(std.testing.allocator, &.{""}, .{ .word = true });
+    defer word.deinit();
+    try std.testing.expect(!word.matchesEmptyEverywhere());
+    var line = try Matcher.init(std.testing.allocator, &.{""}, .{ .whole_line = true });
+    defer line.deinit();
+    try std.testing.expect(!line.matchesEmptyEverywhere());
+    var multiple = try Matcher.init(std.testing.allocator, &.{ "", "" }, .{});
+    defer multiple.deinit();
+    try std.testing.expect(!multiple.matchesEmptyEverywhere());
+}
+
+fn fixedScanAllocationScenario(allocator: std.mem.Allocator) !void {
+    var matcher = try Matcher.init(allocator, &.{ "(?P<missing>absent)", "(?P<head>needle)(?P<digit>7)", "(?u:(?P<cat>猫))" }, .{ .word = true });
+    defer matcher.deinit();
+    const first = (try matcher.findCaptures("needle7 猫", 0)).?;
+    try std.testing.expectEqualStrings("needle", first.group(2).?);
+    try std.testing.expectEqualStrings("7", first.group(3).?);
+    try std.testing.expect(first.group(1) == null and first.group(4) == null);
+    const later = (try matcher.findCaptures("needle7 猫", 7)).?;
+    try std.testing.expectEqualStrings("猫", later.group(4).?);
+    var raw = try Matcher.init(allocator, &.{ "(?-u:(?P<lead>\\xC3))", "(?-u:(?P<tail>\\xA9))" }, .{});
+    defer raw.deinit();
+    const captured = (try raw.findCaptures("é", 1)).?;
+    try std.testing.expectEqualStrings("\xa9", captured.group(2).?);
+    try std.testing.expect(captured.group(1) == null);
+    var cursor = raw.literalCursor("é").?;
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 0, .end = 1 }), try cursor.next(0));
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 1, .end = 2 }), try cursor.next(1));
+}
+
+test "byte Unicode fixed IR scan frees literal descriptors cursors and capture replay on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, fixedScanAllocationScenario, .{});
+}

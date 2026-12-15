@@ -1,0 +1,5 @@
+Build Summary: 4/4 steps succeeded; 20/20 tests passed
+test success
++- run test 20 pass (20 total) 170ms MaxRSS:8M
+   +- compile test Debug native success 416ms MaxRSS:243M
+      +- options cached

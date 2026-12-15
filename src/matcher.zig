@@ -59,12 +59,15 @@ const Regular = struct {
     has_required_literal: bool = false,
     /// A literal compiled for Unicode folding still has no line assertions.
     source_literal: ?[]u8 = null,
+    /// Fixed body used only for span discovery. Captures replay this regex.
+    scan_literal: ?Literal = null,
 
     fn deinit(self: *Regular, allocator: std.mem.Allocator) void {
         self.captures.deinit(allocator);
         self.regex.deinit();
         if (self.metadata_main) |main| allocator.free(main);
         if (self.source_literal) |bytes| allocator.free(bytes);
+        if (self.scan_literal) |*literal| literal.deinit();
     }
 };
 const Entry = union(enum) {
@@ -91,6 +94,8 @@ pub const Matcher = struct {
     literal_set: ?*LiteralSet = null,
     scan_regular: ?*Regular = null,
     scan_literal_set: ?*LiteralSet = null,
+    scan_set_entry_aligned: bool = false,
+    scan_set_byte_mode: ?bool = null,
     line_match_reusable: bool = true,
 
     /// Patterns are copied or compiled; their input storage may be released.
@@ -204,11 +209,11 @@ pub const Matcher = struct {
             // A single pattern needs no joint candidate scan. Retain its
             // first/last-byte filter for both whole-input and short line calls.
             if (self.entries.len == 1) return self.findEntry(&self.entries[0], input, from);
-            const found = set.find(input, from, LiteralContext{ .matcher = self, .input = input }, LiteralContext.accept) orelse return null;
+            const found = self.findLiteralSet(set, input, from, true) orelse return null;
             return found.span;
         }
         if (self.scan_literal_set) |set| {
-            const found = set.find(input, from, LiteralContext{ .matcher = self, .input = input }, LiteralContext.accept) orelse return null;
+            const found = self.findLiteralSet(set, input, from, self.scan_set_entry_aligned) orelse return null;
             return found.span;
         }
         if (self.scan_regular) |regular| {
@@ -240,24 +245,34 @@ pub const Matcher = struct {
     pub fn findCaptures(self: *Matcher, input: []const u8, from: usize) !?CaptureMatch {
         if (from > input.len) return null;
         if (self.literal_set) |set| {
-            const found = set.find(input, from, LiteralContext{ .matcher = self, .input = input }, LiteralContext.accept) orelse return null;
+            const found = self.findLiteralSet(set, input, from, true) orelse return null;
             return .{ .span = found.span, .pattern_index = found.pattern_index, .input = input, .names = self.capture_names };
         }
         var best: ?Span = null;
         var pattern_index: usize = 0;
-        for (self.entries, 0..) |*entry, index| {
-            const candidate = try self.findEntry(entry, input, from) orelse continue;
-            if (best == null or candidate.start < best.?.start) {
-                best = candidate;
-                pattern_index = index;
+        if (self.scan_literal_set != null and self.scan_set_entry_aligned) {
+            const found = self.findLiteralSet(self.scan_literal_set.?, input, from, true) orelse return null;
+            best = found.span;
+            pattern_index = found.pattern_index;
+        } else {
+            for (self.entries, 0..) |*entry, index| {
+                const candidate = try self.findEntry(entry, input, from) orelse continue;
+                if (best == null or candidate.start < best.?.start) {
+                    best = candidate;
+                    pattern_index = index;
+                }
+                if (candidate.start == from) break;
             }
-            if (candidate.start == from) break;
         }
         const span = best orelse return null;
         var result: CaptureMatch = .{ .span = span, .pattern_index = pattern_index, .input = input, .names = self.capture_names };
         switch (self.entries[pattern_index]) {
             .literal => {},
-            .regular => |regular| {
+            .regular => |*regular| {
+                if (regular.scan_literal != null) {
+                    const replay = try regular.regex.findFrom(self.allocator, input, span.start, &regular.captures) orelse return error.InvalidRegex;
+                    if (replay.start != span.start or replay.end != span.end) return error.InvalidRegex;
+                }
                 result.slots = regular.captures.slots;
                 result.group_offset = regular.group_offset;
             },
@@ -310,6 +325,22 @@ pub const Matcher = struct {
     /// program, so initialization conservatively disables reuse for them.
     pub fn canReuseLineMatch(self: *const Matcher) bool {
         return self.line_match_reusable;
+    }
+
+    /// Whether one pattern guarantees an empty match at every byte offset.
+    /// Word/line boundaries and explicit notempty/longest modes need search.
+    pub fn matchesEmptyEverywhere(self: *const Matcher) bool {
+        if (self.entries.len != 1 or self.options.word or self.options.whole_line) return false;
+        return switch (self.entries[0]) {
+            .literal => |literal| literal.needle.len == 0,
+            .regular => |regular| regular: {
+                if (regular.regex.limits.longest or regular.regex.program.notempty or regular.regex.program.notempty_atstart) break :regular false;
+                if (regular.scan_literal) |literal| if (literal.needle.len == 0) break :regular true;
+                const plan = regular.regex.program.zero_width orelse break :regular false;
+                for (plan.paths[0..plan.count]) |path| if (path.assertion_count == 0) break :regular true;
+                break :regular false;
+            },
+        };
     }
 
     pub const LineMatchMode = enum { slow, candidate, confirmed };
@@ -398,6 +429,10 @@ pub const Matcher = struct {
                     break :blk .{ .start = at, .end = at + value.needle.len };
                 },
                 .regular => |*value| blk: {
+                    if (value.scan_literal) |*literal| {
+                        const at = literal.find(input, offset) orelse return null;
+                        break :blk .{ .start = at, .end = at + literal.needle.len };
+                    }
                     const match = try value.regex.findFrom(self.allocator, input, offset, &value.captures) orelse return null;
                     break :blk .{ .start = match.start, .end = match.end };
                 },
@@ -431,10 +466,42 @@ pub const Matcher = struct {
     const LiteralContext = struct {
         matcher: *const Matcher,
         input: []const u8,
-        fn accept(context: LiteralContext, span: Span) bool {
-            return context.matcher.accepts(context.input, span, false);
+        set: *const LiteralSet,
+        entry_aligned: bool,
+        uniform_byte_mode: ?bool,
+        previous_start: ?usize = null,
+        next_index: usize = 0,
+
+        fn accept(context: *@This(), span: Span) bool {
+            if (context.uniform_byte_mode) |byte_mode| return context.matcher.accepts(context.input, span, byte_mode);
+            if (context.previous_start == null or context.previous_start.? != span.start) context.next_index = 0;
+            context.previous_start = span.start;
+            while (context.next_index < context.set.needles.len) {
+                const index = context.next_index;
+                context.next_index += 1;
+                const needle = context.set.needles[index];
+                if (needle.len != span.end - span.start) continue;
+                const bytes = context.input[span.start..span.end];
+                const equal = if (context.set.ascii_insensitive) std.ascii.eqlIgnoreCase(needle, bytes) else std.mem.eql(u8, needle, bytes);
+                if (!equal) continue;
+                const entry = context.matcher.entries[if (context.entry_aligned) index else 0];
+                const byte_mode = if (entry == .regular) entry.regular.allows_byte_matches else false;
+                return context.matcher.accepts(context.input, span, byte_mode);
+            }
+            return false;
         }
     };
+
+    fn findLiteralSet(self: *const Matcher, set: *LiteralSet, input: []const u8, from: usize, entry_aligned: bool) ?LiteralSet.Found {
+        const uniform_byte_mode: ?bool = if (!entry_aligned)
+            (if (self.entries[0] == .regular) self.entries[0].regular.allows_byte_matches else false)
+        else if (self.literal_set != null and self.literal_set.? == set)
+            false
+        else
+            self.scan_set_byte_mode;
+        var context: LiteralContext = .{ .matcher = self, .input = input, .set = set, .entry_aligned = entry_aligned, .uniform_byte_mode = uniform_byte_mode };
+        return set.find(input, from, &context, LiteralContext.accept);
+    }
 
     fn makeLiteralSet(self: *Matcher, insensitive: bool) !?*LiteralSet {
         if (self.entries.len < 2) return null;
@@ -450,7 +517,7 @@ pub const Matcher = struct {
     /// A unified span-only scan avoids searching the same suffix once per
     /// regular pattern. Captures still use each original pattern's storage.
     fn makeScanRegular(self: *Matcher, patterns: []const []const u8, insensitive: bool) !?*Regular {
-        if (self.entries.len < 2 or self.literal_set != null) return null;
+        if (self.entries.len < 2 or self.literal_set != null or self.scan_set_entry_aligned) return null;
         for (self.entries) |entry| switch (entry) {
             .literal => {},
             .regular => |value| if (value.regex.program.extended and value.source_literal == null) return null,
@@ -487,6 +554,29 @@ pub const Matcher = struct {
     }
 
     fn makeRegularLiteralSet(self: *Matcher) !?*LiteralSet {
+        if (self.literal_set == null and self.entries.len != 0) fixed: {
+            for (self.entries) |entry| switch (entry) {
+                .literal => |literal| if (literal.ascii_insensitive) break :fixed,
+                .regular => |regular| if (regular.scan_literal == null) break :fixed,
+            };
+            const needles = try self.allocator.alloc([]const u8, self.entries.len);
+            errdefer self.allocator.free(needles);
+            for (self.entries, needles) |entry, *needle| needle.* = switch (entry) {
+                .literal => |literal| literal.needle,
+                .regular => |regular| regular.scan_literal.?.needle,
+            };
+            const result = try self.allocator.create(LiteralSet);
+            result.* = LiteralSet.initOwned(self.allocator, needles, false);
+            self.scan_set_entry_aligned = true;
+            const first_byte_mode = if (self.entries[0] == .regular) self.entries[0].regular.allows_byte_matches else false;
+            var uniform = true;
+            for (self.entries) |entry| {
+                const byte_mode = if (entry == .regular) entry.regular.allows_byte_matches else false;
+                uniform = uniform and byte_mode == first_byte_mode;
+            }
+            self.scan_set_byte_mode = if (uniform) first_byte_mode else null;
+            return result;
+        }
         if (self.entries.len != 1 or self.entries[0] != .regular) return null;
         const program = self.entries[0].regular.regex.program;
         if (program.extended) return null;
@@ -516,7 +606,13 @@ pub const Matcher = struct {
             const count = if (self.regular_set) |set| set.needles.len else self.matcher.entries.len;
             for (0..count) |index| {
                 if (!self.known[index] or (self.positions[index] != null and self.positions[index].?.start < from)) {
-                    self.positions[index] = if (self.regular_set) |set| self.findLiteral(set.needles[index], from) else try self.matcher.findEntry(&self.matcher.entries[index], self.input, from);
+                    self.positions[index] = if (self.regular_set) |set|
+                        (if (self.matcher.scan_set_entry_aligned)
+                            try self.matcher.findEntry(&self.matcher.entries[index], self.input, from)
+                        else
+                            self.findLiteral(set.needles[index], from, self.matcher.entries[0].regular.allows_byte_matches))
+                    else
+                        try self.matcher.findEntry(&self.matcher.entries[index], self.input, from);
                     self.known[index] = true;
                 }
                 const span = self.positions[index] orelse continue;
@@ -526,13 +622,20 @@ pub const Matcher = struct {
             return best;
         }
 
-        fn findLiteral(self: *const LiteralCursor, needle: []const u8, from: usize) ?Span {
-            if (needle.len == 0) return .{ .start = from, .end = from };
+        fn findLiteral(self: *const LiteralCursor, needle: []const u8, from: usize, byte_mode: bool) ?Span {
+            if (needle.len == 0) {
+                var at = from;
+                while (at <= self.input.len) : (at += 1) {
+                    const span: Span = .{ .start = at, .end = at };
+                    if (self.matcher.accepts(self.input, span, byte_mode)) return span;
+                }
+                return null;
+            }
             var cursor = from;
             while (std.mem.indexOfScalarPos(u8, self.input, cursor, needle[0])) |at| {
                 if (needle.len <= self.input.len - at and std.mem.eql(u8, needle, self.input[at..][0..needle.len])) {
                     const span = Span{ .start = at, .end = at + needle.len };
-                    if (self.matcher.accepts(self.input, span, false)) return span;
+                    if (self.matcher.accepts(self.input, span, byte_mode)) return span;
                 }
                 cursor = at + 1;
             }
@@ -605,11 +708,21 @@ pub const Matcher = struct {
             ((self.options.word and !self.options.whole_line and self.options.unicode) and try metadata.hasRequiredLiteralPath(self.allocator, regex.program));
         const source_literal = if (self.options.fixed_strings or plainLiteral(pattern)) try self.allocator.dupe(u8, pattern) else null;
         errdefer if (source_literal) |bytes| self.allocator.free(bytes);
+        var source_assertion = false;
+        for (lowered.atoms) |atom| if (atom.atom == .assertion) {
+            source_assertion = true;
+            break;
+        };
+        const fixed = if (!source_assertion) try metadata.fixedBody(self.allocator, regex.program, self.options.word or self.options.whole_line) else null;
+        defer if (fixed) |bytes| self.allocator.free(bytes);
+        var scan_literal: ?Literal = if (fixed) |bytes| try Literal.init(self.allocator, bytes, false) else null;
+        errdefer if (scan_literal) |*literal| literal.deinit();
         const captures = try regexz.Captures.init(self.allocator, regex.program);
         return .{
             .regex = regex,
             .captures = captures,
             .source_literal = source_literal,
+            .scan_literal = scan_literal,
             .allows_byte_matches = lowered.byte_mode,
             .metadata_instruction_limit = metadata_limit,
             .metadata_main = metadata_main,

@@ -3,6 +3,53 @@
 const std = @import("std");
 const regexz = @import("regexz");
 
+/// Extract only a fixed, single-path body from compiled instructions. Source
+/// assertions are rejected by the caller; these permitted assertions belong
+/// solely to the CLI word/whole-line wrappers. Captures remain in the regex.
+pub fn fixedBody(allocator: std.mem.Allocator, program: regexz.Program, cli_assertions: bool) !?[]u8 {
+    if (program.extended) return null;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    var index = program.body;
+    for (0..program.instructions.len) |_| switch (program.instructions[index]) {
+        .accept => return try bytes.toOwnedSlice(allocator),
+        .save => |save| index = save.next,
+        .literal_byte => |literal| {
+            try bytes.append(allocator, literal.value);
+            index = literal.next;
+        },
+        .literal_rune => |literal| {
+            var encoded: [4]u8 = undefined;
+            const length = try std.unicode.utf8Encode(literal.value, &encoded);
+            try bytes.appendSlice(allocator, encoded[0..length]);
+            index = literal.next;
+        },
+        .consume => |consume| {
+            if (consume.set.ranges.len != 1 or consume.set.ranges[0].first != consume.set.ranges[0].last) return null;
+            const value = consume.set.ranges[0].first;
+            if (consume.byte_mode) {
+                if (value > 255) return null;
+                try bytes.append(allocator, @intCast(value));
+            } else {
+                var encoded: [4]u8 = undefined;
+                const length = try std.unicode.utf8Encode(value, &encoded);
+                try bytes.appendSlice(allocator, encoded[0..length]);
+            }
+            index = consume.next;
+        },
+        .native_assertion => |assertion| {
+            if (!cli_assertions) return null;
+            switch (assertion.value.kind) {
+                .start_line, .end_line, .start_crlf, .end_crlf, .word_start_half_ascii, .word_end_half_ascii, .word_start_half_unicode, .word_end_half_unicode => {},
+                else => return null,
+            }
+            index = assertion.next;
+        },
+        else => return null,
+    };
+    return null;
+}
+
 /// Reuse the compiler's mandatory literal guarantees before byte patching
 /// drops derived summaries. Required alternatives also cover a leading
 /// zero-width anchor alternation that stops the fixed-prefix extractor.

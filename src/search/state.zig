@@ -117,7 +117,7 @@ pub const State = struct {
             self.stats.matched_lines += 1;
             self.stats.match_groups += 1;
             const first: ?Span = if (found != null and matcher.canReuseLineMatch()) .{ .start = start + found.?.start, .end = start + found.?.end } else null;
-            self.stats.matches += if (self.options.invert) 1 else try occurrences(matcher, content, start, first, terminated, self.options.count_matches, self.options.cancellation);
+            self.stats.matches += if (self.options.invert) 1 else try occurrences(matcher, content, start, first, terminated, self.options.count_matches, self.options.cancellation, self.sink == null);
             if (self.history_count != 0) {
                 const oldest = if (self.history_count == self.history.len) self.history_next else 0;
                 for (0..self.history_count) |i| {
@@ -220,8 +220,13 @@ pub const State = struct {
     }
 };
 
-fn occurrences(matcher: *Matcher, input: []const u8, start: usize, cached_first: ?Span, terminated: bool, count_all: bool, cancellation: ?*const types.CancellationToken) !u64 {
+fn occurrences(matcher: *Matcher, input: []const u8, start: usize, cached_first: ?Span, terminated: bool, count_all: bool, cancellation: ?*const types.CancellationToken, count_only: bool) !u64 {
     if (!count_all) return 1;
+    // Unconstrained empty searches visit every byte position, including the
+    // content end of terminated lines. The physical EOF is suppressed for
+    // an unterminated line. Preserve the selected-line minimum of one.
+    if (count_only and matcher.matchesEmptyEverywhere())
+        return @max(@as(u64, 1), @as(u64, @intCast(input.len - start)) + @intFromBool(terminated));
     // Summary counting gives every selected line at least one occurrence,
     // even when prefix-aware rediscovery finds no printable submatch.
     const first = cached_first orelse (try matcher.find(input, start) orelse return 1);
@@ -239,4 +244,96 @@ fn occurrences(matcher: *Matcher, input: []const u8, start: usize, cached_first:
         from = if (span.end > span.start) span.end else span.end + 1;
     }
     return count;
+}
+
+test "empty count shortcut preserves RG byte positions CRLF NUL and physical EOF" {
+    const Searcher = @import("../searcher.zig").Searcher;
+    const Noop = struct {
+        fn emit(_: ?*anyopaque, _: types.Event) !bool {
+            return true;
+        }
+    };
+    for ([_][]const u8{ "", "()", "(?:(?:[xyz]+)*)*?", "a{0}" }) |pattern| {
+        for ([_]struct { input: []const u8, options: types.Options, matches: u64, lines: u64 }{
+            .{ .input = "aé猫\nlast", .options = .{}, .matches = 11, .lines = 2 },
+            .{ .input = "\xff\xc3\xa9\x80", .options = .{}, .matches = 4, .lines = 1 },
+            .{ .input = "a\r\n\r\nend\r", .options = .{ .crlf = true }, .matches = 7, .lines = 3 },
+            .{ .input = "a\x00é\x00", .options = .{ .terminator = 0 }, .matches = 5, .lines = 2 },
+            .{ .input = "\n", .options = .{}, .matches = 1, .lines = 1 },
+            .{ .input = "", .options = .{}, .matches = 0, .lines = 0 },
+        }) |case| {
+            var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{ .terminator = case.options.terminator });
+            defer matcher.deinit();
+            try std.testing.expect(matcher.matchesEmptyEverywhere());
+            var options = case.options;
+            options.count_matches = true;
+            options.bom_sniffing = false;
+            const searcher = Searcher.init(std.testing.allocator, options);
+            const counted = try searcher.searchDecodedSlice(&matcher, case.input, null);
+            const enumerated = try searcher.searchDecodedSlice(&matcher, case.input, .{ .context = null, .emit = Noop.emit });
+            try std.testing.expectEqualDeep(enumerated, counted);
+            try std.testing.expectEqual(case.matches, counted.matches);
+            try std.testing.expectEqual(case.lines, counted.matched_lines);
+        }
+    }
+}
+
+test "empty count shortcut agrees across reader chunks and limits without changing callback stop" {
+    const Searcher = @import("../searcher.zig").Searcher;
+    const input = "aé猫\n\nlast\xff";
+    var matcher = try Matcher.init(std.testing.allocator, &.{"(?:(?:[xyz]+)*)*?"}, .{});
+    defer matcher.deinit();
+    for ([_]types.Options{
+        .{ .count_matches = true, .bom_sniffing = false },
+        .{ .count_matches = true, .bom_sniffing = false, .max_count = 2, .after_context = 1 },
+        .{ .count_matches = true, .bom_sniffing = false, .invert = true },
+    }) |options| {
+        const searcher = Searcher.init(std.testing.allocator, options);
+        const expected = try searcher.searchDecodedSlice(&matcher, input, null);
+        for ([_]usize{ 1, 2, 3, 17 }) |chunk| {
+            var reader = std.Io.Reader.fixed(input);
+            const actual = try searcher.searchReader(&matcher, &reader, .{ .buffer_size = chunk }, null);
+            try std.testing.expectEqualDeep(expected, actual);
+        }
+    }
+    const Stop = struct {
+        fn emit(_: ?*anyopaque, _: types.Event) !bool {
+            return false;
+        }
+    };
+    const stopped = try Searcher.init(std.testing.allocator, .{ .count_matches = true }).searchDecodedSlice(&matcher, input, .{ .context = null, .emit = Stop.emit });
+    try std.testing.expect(stopped.stopped);
+    try std.testing.expectEqual(@as(u64, 1), stopped.matched_lines);
+    try std.testing.expectEqual(@as(u64, 7), stopped.matches);
+}
+
+test "empty count shortcut retains constrained matching and already canceled behavior" {
+    const Searcher = @import("../searcher.zig").Searcher;
+    const Noop = struct {
+        fn emit(_: ?*anyopaque, _: types.Event) !bool {
+            return true;
+        }
+    };
+    for ([_]struct { patterns: []const []const u8, options: @import("../matcher.zig").Options }{
+        .{ .patterns = &.{"^"}, .options = .{} },
+        .{ .patterns = &.{""}, .options = .{ .word = true } },
+        .{ .patterns = &.{""}, .options = .{ .whole_line = true } },
+        .{ .patterns = &.{ "a", "" }, .options = .{} },
+    }) |case| {
+        var matcher = try Matcher.init(std.testing.allocator, case.patterns, case.options);
+        defer matcher.deinit();
+        try std.testing.expect(!matcher.matchesEmptyEverywhere());
+        const searcher = Searcher.init(std.testing.allocator, .{ .count_matches = true });
+        try std.testing.expectEqualDeep(
+            try searcher.searchDecodedSlice(&matcher, "aa \n", .{ .context = null, .emit = Noop.emit }),
+            try searcher.searchDecodedSlice(&matcher, "aa \n", null),
+        );
+    }
+    var matcher = try Matcher.init(std.testing.allocator, &.{""}, .{});
+    defer matcher.deinit();
+    var cancellation: types.CancellationToken = .init;
+    cancellation.cancel();
+    const canceled = try Searcher.init(std.testing.allocator, .{ .count_matches = true, .cancellation = &cancellation }).searchDecodedSlice(&matcher, "aaa", null);
+    try std.testing.expect(canceled.stopped);
+    try std.testing.expectEqual(@as(u64, 0), canceled.matches);
 }
