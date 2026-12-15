@@ -360,6 +360,10 @@ pub const LiteralSet = struct {
     count: usize = 0,
     too_many: bool = false,
     trie: ?Trie = null,
+    /// Single-pattern sets reuse the tuned first/last-byte literal scanner
+    /// instead of the pair filter, whose candidate lanes cost more when the
+    /// pair is common but the complete literal is rare.
+    single: ?Literal = null,
     /// Exact two-byte candidate masks for trie-backed sets.
     pair_ok: bool = false,
     pair_first_bytes: [16]u8 = undefined,
@@ -443,6 +447,7 @@ pub const LiteralSet = struct {
             }
         }
         errdefer self.deinit();
+        if (!self.empty and needles.len == 1) self.single = try Literal.init(allocator, needles[0], insensitive);
         try self.buildTrie();
         return self;
     }
@@ -453,6 +458,7 @@ pub const LiteralSet = struct {
     }
 
     pub fn deinit(self: *LiteralSet) void {
+        if (self.single) |*literal| literal.deinit();
         if (self.trie) |*trie| trie.deinit(self.allocator);
         self.allocator.free(self.needles);
         self.* = undefined;
@@ -527,6 +533,7 @@ pub const LiteralSet = struct {
     }
 
     fn candidate(self: *LiteralSet, input: []const u8, from: usize) ?usize {
+        if (self.single) |*literal| return literal.find(input, from);
         if (self.trie != null and self.pair_ok) return self.pairCandidate(input, from);
         if (self.multi) |*filter| {
             if (!self.ascii_insensitive) {
