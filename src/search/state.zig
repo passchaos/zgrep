@@ -14,6 +14,7 @@ const Line = struct {
 };
 
 pub const State = struct {
+    const CountPlan = union(enum) { none, empty, fixed, set: Matcher.SingleSetRepeat };
     allocator: std.mem.Allocator,
     options: types.Options,
     sink: ?types.Sink,
@@ -33,6 +34,8 @@ pub const State = struct {
     scan_ready: bool = false,
     scan_done: bool = false,
     scan_pending: ?Span = null,
+    count_matcher: ?*const Matcher = null,
+    count_plan: CountPlan = .none,
 
     pub fn init(allocator: std.mem.Allocator, options: types.Options, sink: ?types.Sink, copy_history: bool) !State {
         const history = try allocator.alloc(Line, options.before_context);
@@ -101,12 +104,34 @@ pub const State = struct {
             .slow
         else
             matcher.lineMatchMode(self.options.terminator, self.options.crlf);
-        const found = if (mode == .confirmed)
+        const selection_end = if (!terminated) end else if (!self.options.crlf) raw_end else if (raw_end > start and buffer[raw_end - 1] == '\r') content_end else end;
+        var counted: ?u64 = null;
+        if (self.sink == null and self.options.count_matches and !self.options.invert) {
+            if (self.count_matcher != matcher) {
+                self.count_matcher = matcher;
+                self.count_plan = if (matcher.matchesEmptyEverywhere()) .empty else if (matcher.singleSetRepeat()) |repeat| .{ .set = repeat } else if (matcher.hasFixedCount()) .fixed else .none;
+            }
+            switch (self.count_plan) {
+                .none => {},
+                .empty => counted = @max(@as(u64, 1), @as(u64, @intCast(content.len - start)) + @intFromBool(terminated)),
+                .set => |repeat| {
+                    // Nullable greedy runs always select the line. Nonnullable
+                    // runs require the same capped haystack as selection.
+                    if (repeat.kind == .greedy_star or selection_end == content_end)
+                        counted = countSetOccurrences(repeat, content, start, terminated, self.options.cancellation);
+                },
+                .fixed => if (selection_end == content_end) {
+                    counted = try matcher.countFixedOccurrences(content, start, terminated, self.options.cancellation);
+                },
+            }
+        }
+        const found: ?Span = if (counted) |count|
+            (if (count != 0) .{ .start = 0, .end = 0 } else null)
+        else if (mode == .confirmed)
             try self.findConfirmed(matcher, buffer, start, end, terminated)
         else blk: {
             // Slow/candidate confirmation strips only the complete configured
             // terminator. In CRLF mode an isolated LF stays in the haystack.
-            const selection_end = if (!terminated) end else if (!self.options.crlf) raw_end else if (raw_end > start and buffer[raw_end - 1] == '\r') content_end else end;
             break :blk try matcher.find(buffer[start..selection_end], 0);
         };
         const line: Line = .{ .bytes = bytes, .number = self.number, .offset = self.offset, .span = found, .matching = .{ .buffer = buffer, .start = start } };
@@ -117,7 +142,7 @@ pub const State = struct {
             self.stats.matched_lines += 1;
             self.stats.match_groups += 1;
             const first: ?Span = if (found != null and matcher.canReuseLineMatch()) .{ .start = start + found.?.start, .end = start + found.?.end } else null;
-            self.stats.matches += if (self.options.invert) 1 else try occurrences(matcher, content, start, first, terminated, self.options.count_matches, self.options.cancellation, self.sink == null);
+            self.stats.matches += if (self.options.invert) 1 else if (counted) |count| @max(@as(u64, 1), count) else try occurrences(matcher, content, start, first, terminated, self.options.count_matches, self.options.cancellation, self.sink == null and self.count_plan != .none);
             if (self.history_count != 0) {
                 const oldest = if (self.history_count == self.history.len) self.history_next else 0;
                 for (0..self.history_count) |i| {
@@ -231,7 +256,7 @@ fn occurrences(matcher: *Matcher, input: []const u8, start: usize, cached_first:
         if (try matcher.countFixedOccurrences(input, start, terminated, cancellation)) |count|
             return @max(@as(u64, 1), count);
         if (matcher.singleSetRepeat()) |repeat|
-            return countSetOccurrences(repeat, input, start, terminated, cancellation);
+            return @max(@as(u64, 1), countSetOccurrences(repeat, input, start, terminated, cancellation));
     }
     // Summary counting gives every selected line at least one occurrence,
     // even when prefix-aware rediscovery finds no printable submatch.
@@ -278,7 +303,7 @@ fn countSetOccurrences(repeat: anytype, input: []const u8, start: usize, termina
         at = next orelse at + 1;
     }
     if (repeat.kind == .greedy_star and (final_run or (terminated and at == input.len))) count += 1;
-    return @max(@as(u64, 1), count);
+    return count;
 }
 
 test "empty count shortcut preserves RG byte positions CRLF NUL and physical EOF" {
@@ -465,5 +490,41 @@ test "single-set counts preserve complete four MiB run work in slice and reader 
             var reader = std.Io.Reader.fixed(input);
             try std.testing.expectEqualDeep(slice, try searcher.searchReader(&matcher, &reader, .{ .buffer_size = 4096 }, null));
         }
+    }
+}
+
+test "count-only selection reuses fixed and repeated-set counts without entering regex execution" {
+    const Searcher = @import("../searcher.zig").Searcher;
+    for ([_]struct { pattern: []const u8, input: []const u8, expected: u64 }{
+        .{ .pattern = "(?:needle7)", .input = "x needle7 needle7\n", .expected = 2 },
+        .{ .pattern = "[xyz]*", .input = "xxxxxxxx", .expected = 1 },
+        .{ .pattern = "[xyz]+?", .input = "x y z\n", .expected = 3 },
+        .{ .pattern = "[xyz]+?", .input = "abcdef\n", .expected = 0 },
+        .{ .pattern = "(?:(?:[xyz]+)*)*?", .input = "xxxx\n", .expected = 5 },
+    }) |case| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{case.pattern}, .{});
+        defer matcher.deinit();
+        const stats = try Searcher.init(std.testing.allocator, .{ .count_matches = true }).searchDecodedSlice(&matcher, case.input, null);
+        try std.testing.expectEqual(case.expected, stats.matches);
+        try std.testing.expect(matcher.entries[0].regular.regex.replace_workspace == null);
+    }
+}
+
+test "count-only selection keeps the bare LF CRLF confirmation haystack" {
+    const Searcher = @import("../searcher.zig").Searcher;
+    const Noop = struct {
+        fn emit(_: ?*anyopaque, _: types.Event) !bool {
+            return true;
+        }
+    };
+    for ([_][]const u8{ "(?-R:\\n)+?", "(?-R:\\n)*", "(?-R:\\n)" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{ .multiline = true, .crlf = true });
+        defer matcher.deinit();
+        const searcher = Searcher.init(std.testing.allocator, .{ .count_matches = true, .crlf = true });
+        const input = "abc\n\r\n\n";
+        try std.testing.expectEqualDeep(
+            try searcher.searchDecodedSlice(&matcher, input, .{ .context = null, .emit = Noop.emit }),
+            try searcher.searchDecodedSlice(&matcher, input, null),
+        );
     }
 }

@@ -114,6 +114,63 @@ pub const Literal = struct {
         return null;
     }
 
+    /// Count non-overlapping, nonempty matches in one vector scan. Rejected
+    /// candidates advance by one origin; only accepted spans exclude overlap.
+    /// Callbacks borrow the input and may cancel without allocating storage.
+    pub fn count(self: *const Literal, input: []const u8, from: usize, context: anytype, comptime accept: fn (@TypeOf(context), Span) bool, comptime canceled: fn (@TypeOf(context)) bool) u64 {
+        if (self.needle.len == 0 or from > input.len or self.needle.len > input.len - from) return 0;
+        const first: @Vector(32, u8) = @splat(self.needle[0]);
+        const last: @Vector(32, u8) = @splat(self.needle[self.needle.len - 1]);
+        const limit = input.len - self.needle.len;
+        const candidate_bytes = input[0 .. limit + 1];
+        var offset = from;
+        var accepted_end = from;
+        var total: u64 = 0;
+        var empty_windows: u3 = 0;
+        while (offset <= limit and limit - offset >= 31) {
+            if (canceled(context)) return total;
+            const window = self.pairWindow(input, offset, first, last);
+            var bits = window.bits;
+            while (bits != 0) {
+                const at = offset + @ctz(bits);
+                bits &= bits - 1;
+                if (at < accepted_end) continue;
+                if (canceled(context)) return total;
+                if (!self.equal(input[at..][0..self.needle.len])) continue;
+                const span: Span = .{ .start = at, .end = at + self.needle.len };
+                if (accept(context, span)) {
+                    total += 1;
+                    accepted_end = span.end;
+                }
+            }
+            offset = @max(offset + 32, accepted_end);
+            if (offset > limit) return total;
+            if (window.has_first) {
+                empty_windows = 0;
+            } else {
+                empty_windows += 1;
+                // Keep the established ASCII gap policy: frequent false
+                // first bytes stay in native windows; absence uses FirstFilter.
+                if (self.first_filter == null or empty_windows == 4) {
+                    if (canceled(context)) return total;
+                    offset = self.findFirst(candidate_bytes, offset) orelse return total;
+                    empty_windows = 0;
+                }
+            }
+        }
+        while (offset <= limit) {
+            if (canceled(context)) return total;
+            const at = self.findFirst(candidate_bytes, offset) orelse return total;
+            if (canceled(context)) return total;
+            const span: Span = .{ .start = at, .end = at + self.needle.len };
+            if (self.equal(input[at..][0..self.needle.len]) and accept(context, span)) {
+                total += 1;
+                offset = span.end;
+            } else offset = at + 1;
+        }
+        return total;
+    }
+
     const PairWindow = struct { bits: u32, has_first: bool };
     inline fn pairWindow(self: *const Literal, input: []const u8, offset: usize, first: @Vector(32, u8), last: @Vector(32, u8)) PairWindow {
         var a: @Vector(32, u8) = input[offset..][0..32].*;
@@ -317,6 +374,123 @@ pub const LiteralSet = struct {
 
 fn acceptAll(_: void, _: Span) bool {
     return true;
+}
+
+fn neverCanceled(_: void) bool {
+    return false;
+}
+
+fn countByFind(literal: *const Literal, input: []const u8, start: usize) u64 {
+    if (literal.needle.len == 0) return 0;
+    var from = start;
+    var total: u64 = 0;
+    while (literal.find(input, from)) |at| {
+        total += 1;
+        from = at + literal.needle.len;
+    }
+    return total;
+}
+
+test "single literal count processes all window candidates without overlapping accepted spans" {
+    const samples = [_]struct { needle: []const u8, input: []const u8, insensitive: bool = false }{
+        .{ .needle = "aa", .input = "a" ** 193 },
+        .{ .needle = "aaa", .input = "a" ** 193 },
+        .{ .needle = "aba", .input = ("ab" ** 96) ++ "a" },
+        .{ .needle = "abab", .input = ("abxb" ** 32) ++ ("abab" ** 32) },
+        .{ .needle = "ABA", .input = ("aBa ABA aba " ** 17), .insensitive = true },
+        .{ .needle = "\xffA\x80", .input = ("\xffa\x80\xffA\x80 " ** 32), .insensitive = true },
+    };
+    for (samples) |sample| {
+        var literal = try Literal.init(std.testing.allocator, sample.needle, sample.insensitive);
+        defer literal.deinit();
+        const first = literal.find(sample.input, 0);
+        for (0..sample.input.len + 2) |start| {
+            try std.testing.expectEqual(countByFind(&literal, sample.input, start), literal.count(sample.input, start, {}, acceptAll, neverCanceled));
+        }
+        try std.testing.expectEqual(first, literal.find(sample.input, 0));
+    }
+}
+
+test "single literal count retains boundary tail long-needle and absence candidates" {
+    for ([_]usize{ 31, 32, 127, 128 }) |position| {
+        var input: [200]u8 = @splat('?');
+        @memcpy(input[position..][0..2], "xy");
+        @memcpy(input[190..192], "xy");
+        var literal = try Literal.init(std.testing.allocator, "xy", false);
+        defer literal.deinit();
+        try std.testing.expectEqual(@as(u64, 2), literal.count(&input, 0, {}, acceptAll, neverCanceled));
+        for ([_]usize{ 0, position, position + 1, 190, 191, input.len }) |start| {
+            try std.testing.expectEqual(countByFind(&literal, &input, start), literal.count(&input, start, {}, acceptAll, neverCanceled));
+        }
+    }
+    const needle = "A" ++ ("x" ** 71) ++ "Z";
+    var long_input: [320]u8 = @splat('?');
+    for ([_]usize{ 31, 128, 245 }) |at| @memcpy(long_input[at..][0..needle.len], needle);
+    var long = try Literal.init(std.testing.allocator, needle, false);
+    defer long.deinit();
+    try std.testing.expectEqual(@as(u64, 3), long.count(&long_input, 0, {}, acceptAll, neverCanceled));
+    for (0..long_input.len + 2) |start| {
+        try std.testing.expectEqual(countByFind(&long, &long_input, start), long.count(&long_input, start, {}, acceptAll, neverCanceled));
+    }
+    const absent_input = "?" ** 1024;
+    var absent = try Literal.init(std.testing.allocator, "needle", false);
+    defer absent.deinit();
+    try std.testing.expectEqual(@as(u64, 0), absent.count(absent_input, 0, {}, acceptAll, neverCanceled));
+    var raw_input: [160]u8 = @splat(0x80);
+    for ([_]usize{ 31, 32, 127, 128 }) |at| raw_input[at] = 0xff;
+    var raw = try Literal.init(std.testing.allocator, "\xff", false);
+    defer raw.deinit();
+    try std.testing.expectEqual(@as(u64, 4), raw.count(&raw_input, 0, {}, acceptAll, neverCanceled));
+}
+
+test "single literal count retries overlapping word rejections and stops canceled candidate batches" {
+    const Words = struct {
+        input: []const u8,
+        calls: usize = 0,
+        fn accept(self: *@This(), span: Span) bool {
+            self.calls += 1;
+            return !(span.start != 0 and std.ascii.isAlphanumeric(self.input[span.start - 1])) and
+                !(span.end < self.input.len and std.ascii.isAlphanumeric(self.input[span.end]));
+        }
+        fn canceled(_: *@This()) bool {
+            return false;
+        }
+    };
+    var input: [96]u8 = @splat(' ');
+    @memcpy(input[30..34], "a!!!");
+    var words: Words = .{ .input = &input };
+    var punctuation = try Literal.init(std.testing.allocator, "!!", false);
+    defer punctuation.deinit();
+    try std.testing.expectEqual(@as(u64, 1), punctuation.count(&input, 0, &words, Words.accept, Words.canceled));
+    try std.testing.expectEqual(@as(usize, 2), words.calls);
+    const Stop = struct {
+        accepted: usize = 0,
+        fn accept(self: *@This(), _: Span) bool {
+            self.accepted += 1;
+            return true;
+        }
+        fn canceled(self: *@This()) bool {
+            return self.accepted == 3;
+        }
+    };
+    var stop: Stop = .{};
+    var dense = try Literal.init(std.testing.allocator, "aa", false);
+    defer dense.deinit();
+    try std.testing.expectEqual(@as(u64, 3), dense.count("a" ** 160, 0, &stop, Stop.accept, Stop.canceled));
+    try std.testing.expectEqual(@as(usize, 3), stop.accepted);
+}
+
+test "single literal count keeps find immutable and needs no allocation after initialization" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var literal = try Literal.init(failing.allocator(), "ABA", true);
+    defer literal.deinit();
+    const initialized = failing.alloc_index;
+    failing.fail_index = initialized;
+    const input = "aba ABA aBa " ** 32;
+    const first = literal.find(input, 0);
+    try std.testing.expectEqual(@as(u64, 96), literal.count(input, 0, {}, acceptAll, neverCanceled));
+    try std.testing.expectEqual(first, literal.find(input, 0));
+    try std.testing.expectEqual(initialized, failing.alloc_index);
 }
 
 test "literal set scans absent and dense patterns together and keeps source ties" {

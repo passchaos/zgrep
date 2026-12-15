@@ -70,9 +70,10 @@ pub fn run(resources: Resources, config: Config, path: []const u8, writer: *std.
     };
     // Summary printers rediscover matches in the complete event context.
     // Keep assertion-free line counters on their fused search path.
+    const fixed_line_count = !options.statistics and resources.replacer == null and matcher.canCountFixedInLine();
     const summary_count = !options.quiet and
         (options.mode == .count_matches or (options.mode == .count and (options.only_matching or search_options.multiline))) and
-        (search_options.multiline or !matcher.canReuseLineMatch());
+        (search_options.multiline or (!matcher.canReuseLineMatch() and !fixed_line_count));
     const use_json = summary_count or options.mode == .json or (options.statistics and (options.mode != .lines or options.quiet));
     var json = zgrep.printer.Json.init(resources.allocator, writer, display_path, .{
         .matcher = matcher,
@@ -172,6 +173,46 @@ test "summary count rediscovers multiline source context and excludes CRLF raw d
         const result = try run(.{ .allocator = std.testing.allocator, .io = std.testing.io, .matcher = &matcher, .workspace = &workspace }, .{ .options = &options, .input = .{ .mmap = .never }, .filename = false }, path, &output.writer, false);
         try std.testing.expect(result.matched);
         try std.testing.expectEqualStrings(example.expected, output.written());
+    }
+}
+
+test "fixed line count agrees with summary rediscovery for word byte Unicode and CRLF" {
+    for ([_]struct { input: []const u8, pattern: []const u8, word: bool = false, whole_line: bool = false, crlf: bool = false, expected: []const u8 }{
+        .{ .input = "needle7 needle7 xneedle7\nneedle7\n", .pattern = "(?-u:needle7)", .word = true, .expected = "3\n" },
+        .{ .input = "needle7 猫 xneedle7 猫x\n猫 needle7\n", .pattern = "(?-u:needle7|(?u:猫))", .word = true, .expected = "4\n" },
+        .{ .input = "é\n", .pattern = "(?-u:\\xA9)", .expected = "1\n" },
+        .{ .input = "foo\r\nfoo xx\r\nfoo\r", .pattern = "(?-u:foo)", .whole_line = true, .crlf = true, .expected = "2\r\n" },
+        .{ .input = " \xff \r\n", .pattern = "(?-u:\\xFF)", .word = true, .crlf = true, .expected = "1\r\n" },
+    }) |example| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input", .data = example.input });
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, "input", std.testing.allocator);
+        defer std.testing.allocator.free(path);
+        var options = Options.init(std.testing.allocator);
+        defer options.deinit();
+        options.mode = .count_matches;
+        options.match = .{ .word = example.word, .whole_line = example.whole_line, .crlf = example.crlf };
+        options.search = .{ .count_matches = true, .crlf = example.crlf, .binary = .text, .bom_sniffing = false };
+        try options.addPattern(example.pattern);
+        var matcher = try zgrep.Matcher.init(std.testing.allocator, &.{example.pattern}, options.match);
+        defer matcher.deinit();
+        try std.testing.expect(matcher.canCountFixedInLine());
+        var workspace = zgrep.SearchWorkspace.init(std.testing.allocator);
+        defer workspace.deinit();
+        var fast = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer fast.deinit();
+        var summary = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer summary.deinit();
+        const resources: Resources = .{ .allocator = std.testing.allocator, .io = std.testing.io, .matcher = &matcher, .workspace = &workspace };
+        const config: Config = .{ .options = &options, .input = .{ .mmap = .never }, .filename = false };
+        const counted = try run(resources, config, path, &fast.writer, false);
+        options.statistics = true;
+        const rediscovered = try run(resources, config, path, &summary.writer, false);
+        try std.testing.expectEqualStrings(example.expected, fast.written());
+        try std.testing.expectEqualStrings(summary.written(), fast.written());
+        try std.testing.expectEqual(counted.matched, rediscovered.matched);
+        try std.testing.expectEqual(counted.search.matches, rediscovered.statistics.matches);
     }
 }
 

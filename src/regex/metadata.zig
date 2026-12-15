@@ -116,6 +116,90 @@ pub fn fixedBody(allocator: std.mem.Allocator, program: regexz.Program, cli_asse
     return null;
 }
 
+pub const LiteralAlternatives = struct {
+    items: [][]const u8,
+    pub fn deinit(self: LiteralAlternatives, allocator: std.mem.Allocator) void {
+        for (self.items) |item| allocator.free(item);
+        allocator.free(self.items);
+    }
+};
+
+/// Enumerate a bounded fixed language in compiled left-branch priority order.
+/// Repetition splits, cycles, source predicates and variable classes stay on
+/// the original regex. Both duplicate and empty paths retain their priority.
+pub fn fixedAlternatives(allocator: std.mem.Allocator, program: regexz.Program, cli_assertions: bool) !?LiteralAlternatives {
+    if (program.extended) return null;
+    const Builder = struct {
+        program: regexz.Program,
+        cli_assertions: bool,
+        ancestors: [256]usize = undefined,
+        prefix: [64]u8 = undefined,
+        paths: [8][64]u8 = undefined,
+        lengths: [8]usize = undefined,
+        count: usize = 0,
+        total: usize = 0,
+
+        fn walk(self: *@This(), index: usize, length: usize, depth: usize) bool {
+            if (depth == self.ancestors.len) return false;
+            for (self.ancestors[0..depth]) |previous| if (previous == index) return false;
+            self.ancestors[depth] = index;
+            switch (self.program.instructions[index]) {
+                .accept => {
+                    if (self.count == self.paths.len or self.total + length > 64) return false;
+                    @memcpy(self.paths[self.count][0..length], self.prefix[0..length]);
+                    self.lengths[self.count] = length;
+                    self.count += 1;
+                    self.total += length;
+                    return true;
+                },
+                .save => |save| return self.walk(save.next, length, depth + 1),
+                .literal_byte => |literal| return self.append(literal.value, true, literal.next, length, depth),
+                .literal_rune => |literal| return self.append(literal.value, false, literal.next, length, depth),
+                .consume => |consume| {
+                    if (consume.set.ranges.len != 1 or consume.set.ranges[0].first != consume.set.ranges[0].last) return false;
+                    return self.append(consume.set.ranges[0].first, consume.byte_mode, consume.next, length, depth);
+                },
+                .split => |split| {
+                    if (!split.alternation or split.progress != null) return false;
+                    return self.walk(split.left, length, depth + 1) and self.walk(split.right, length, depth + 1);
+                },
+                .native_assertion => |assertion| {
+                    if (!self.cli_assertions) return false;
+                    switch (assertion.value.kind) {
+                        .start_line, .end_line, .start_crlf, .end_crlf, .word_start_half_ascii, .word_end_half_ascii, .word_start_half_unicode, .word_end_half_unicode => {},
+                        else => return false,
+                    }
+                    return self.walk(assertion.next, length, depth + 1);
+                },
+                else => return false,
+            }
+        }
+
+        fn append(self: *@This(), value: u21, byte_mode: bool, next: usize, length: usize, depth: usize) bool {
+            var encoded: [4]u8 = undefined;
+            const width: usize = if (byte_mode) blk: {
+                if (value > 255) return false;
+                encoded[0] = @intCast(value);
+                break :blk 1;
+            } else std.unicode.utf8Encode(value, &encoded) catch return false;
+            if (length + width > self.prefix.len) return false;
+            @memcpy(self.prefix[length..][0..width], encoded[0..width]);
+            return self.walk(next, length + width, depth + 1);
+        }
+    };
+    var builder: Builder = .{ .program = program, .cli_assertions = cli_assertions };
+    if (!builder.walk(program.body, 0, 0) or builder.count == 0) return null;
+    const items = try allocator.alloc([]const u8, builder.count);
+    errdefer allocator.free(items);
+    var initialized: usize = 0;
+    errdefer for (items[0..initialized]) |item| allocator.free(item);
+    for (items, 0..) |*item, index| {
+        item.* = try allocator.dupe(u8, builder.paths[index][0..builder.lengths[index]]);
+        initialized += 1;
+    }
+    return .{ .items = items };
+}
+
 /// Reuse the compiler's mandatory literal guarantees before byte patching
 /// drops derived summaries. Required alternatives also cover a leading
 /// zero-width anchor alternation that stops the fixed-prefix extractor.

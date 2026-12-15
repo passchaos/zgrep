@@ -63,6 +63,8 @@ const Regular = struct {
     source_literal: ?[]u8 = null,
     /// Fixed body used only for span discovery. Captures replay this regex.
     scan_literal: ?Literal = null,
+    /// Owns both the alternative bytes and their LiteralSet descriptors.
+    scan_alternatives: ?*LiteralSet = null,
 
     fn deinit(self: *Regular, allocator: std.mem.Allocator) void {
         self.captures.deinit(allocator);
@@ -70,6 +72,11 @@ const Regular = struct {
         if (self.metadata_main) |main| allocator.free(main);
         if (self.source_literal) |bytes| allocator.free(bytes);
         if (self.scan_literal) |*literal| literal.deinit();
+        if (self.scan_alternatives) |set| {
+            for (set.needles) |needle| allocator.free(needle);
+            set.deinit();
+            allocator.destroy(set);
+        }
     }
 };
 const Entry = union(enum) {
@@ -271,7 +278,7 @@ pub const Matcher = struct {
         switch (self.entries[pattern_index]) {
             .literal => {},
             .regular => |*regular| {
-                if (regular.scan_literal != null) {
+                if (regular.scan_literal != null or regular.scan_alternatives != null) {
                     const replay = try regular.regex.findFrom(self.allocator, input, span.start, &regular.captures) orelse return error.InvalidRegex;
                     if (replay.start != span.start or replay.end != span.end) return error.InvalidRegex;
                 }
@@ -348,8 +355,34 @@ pub const Matcher = struct {
     /// Count nonempty fixed matches without rebuilding per-match discovery
     /// contexts. Null means a variable or multi-pattern matcher. Cancellation
     /// returns the count reached so far, as ordinary occurrence iteration does.
+    pub fn hasFixedCount(self: *const Matcher) bool {
+        if (self.entries.len != 1) return false;
+        return switch (self.entries[0]) {
+            .literal => |literal| literal.needle.len != 0,
+            .regular => |regular| if (regular.scan_literal) |literal| literal.needle.len != 0 else if (regular.scan_alternatives) |set| !set.empty else false,
+        };
+    }
+
+    /// Count-only callers can skip capture/summary replay for this finite
+    /// language. This does not broaden line-match reuse or source metadata.
+    pub fn canCountFixedInLine(self: *const Matcher) bool {
+        if (self.entries.len == 0) return false;
+        for (self.entries) |entry| switch (entry) {
+            .literal => {},
+            .regular => |regular| {
+                if (regular.source_assertion or regular.regex.program.notempty or regular.regex.program.notempty_atstart or regular.regex.limits.longest) return false;
+                if (regular.scan_literal == null and regular.scan_alternatives == null) return false;
+            },
+        };
+        return true;
+    }
+
     pub fn countFixedOccurrences(self: *const Matcher, input: []const u8, start: usize, terminated: bool, token: ?*const CancellationToken) !?u64 {
         if (self.entries.len != 1) return null;
+        if (self.entries[0] == .regular) {
+            if (!self.canCountFixedInLine()) return null;
+            if (self.entries[0].regular.scan_alternatives) |set| return self.countAlternatives(set, input, start, terminated, token, self.entries[0].regular.allows_byte_matches);
+        }
         var byte_mode = false;
         const literal: *const Literal = switch (self.entries[0]) {
             .literal => |*value| value,
@@ -361,17 +394,41 @@ pub const Matcher = struct {
         };
         if (literal.needle.len == 0) return null;
         // Nonempty literals never add a match at EOF, for either termination.
-        _ = terminated;
-        var count: u64 = 0;
+        return literal.count(input, start, FixedCountContext{ .matcher = self, .input = input, .byte_mode = byte_mode, .token = token }, FixedCountContext.accept, FixedCountContext.canceled);
+    }
+
+    const FixedCountContext = struct {
+        matcher: *const Matcher,
+        input: []const u8,
+        byte_mode: bool,
+        token: ?*const CancellationToken,
+        fn accept(context: @This(), span: Span) bool {
+            return context.matcher.accepts(context.input, span, context.byte_mode);
+        }
+        fn canceled(context: @This()) bool {
+            return if (context.token) |token| token.isCanceled() else false;
+        }
+    };
+
+    fn findAlternatives(self: *const Matcher, set: *LiteralSet, input: []const u8, from: usize, byte_mode: bool) ?LiteralSet.Found {
+        return set.find(input, from, FixedCountContext{ .matcher = self, .input = input, .byte_mode = byte_mode, .token = null }, FixedCountContext.accept);
+    }
+
+    fn countAlternatives(self: *const Matcher, set: *LiteralSet, input: []const u8, start: usize, terminated: bool, token: ?*const CancellationToken, byte_mode: bool) u64 {
+        if (start > input.len) return 0;
         var from = start;
-        while (from < input.len) {
+        var count: u64 = 0;
+        var previous: ?Span = null;
+        while (previous == null or from < input.len or (terminated and from == input.len)) {
             if (token) |cancel| if (cancel.isCanceled()) break;
-            const at = literal.find(input, from) orelse break;
-            const span: Span = .{ .start = at, .end = at + literal.needle.len };
-            if (self.accepts(input, span, byte_mode)) {
-                count += 1;
-                from = span.end;
-            } else from = span.start + 1;
+            const span = (self.findAlternatives(set, input, from, byte_mode) orelse break).span;
+            const adjacent_empty = if (previous) |last| span.start == span.end and last.start != last.end and last.end == span.start else false;
+            if (!adjacent_empty) count += 1;
+            previous = span;
+            if (span.start == span.end) {
+                if (span.end == input.len) break;
+                from = span.end + 1;
+            } else from = span.end;
         }
         return count;
     }
@@ -475,6 +532,7 @@ pub const Matcher = struct {
                         const at = literal.find(input, offset) orelse return null;
                         break :blk .{ .start = at, .end = at + literal.needle.len };
                     }
+                    if (value.scan_alternatives) |set| return (self.findAlternatives(set, input, offset, value.allows_byte_matches) orelse return null).span;
                     const match = try value.regex.findFrom(self.allocator, input, offset, &value.captures) orelse return null;
                     break :blk .{ .start = match.start, .end = match.end };
                 },
@@ -620,7 +678,7 @@ pub const Matcher = struct {
             return result;
         }
         if (self.entries.len != 1 or self.entries[0] != .regular) return null;
-        if (self.entries[0].regular.scan_literal != null) return null;
+        if (self.entries[0].regular.scan_literal != null or self.entries[0].regular.scan_alternatives != null) return null;
         const program = self.entries[0].regular.regex.program;
         if (program.extended) return null;
         const literals = program.literal_set orelse program.caseless_literal_set orelse return null;
@@ -691,6 +749,9 @@ pub const Matcher = struct {
             if (!set.ascii_insensitive and set.needles.len <= 16) return .{ .matcher = self, .input = input, .regular_set = set };
         }
         if (self.entries.len == 1 and self.entries[0] == .regular and self.entries[0].regular.scan_literal != null) return .{ .matcher = self, .input = input };
+        if (self.entries.len == 1 and self.entries[0] == .regular) {
+            if (self.entries[0].regular.scan_alternatives) |set| return .{ .matcher = self, .input = input, .regular_set = set };
+        }
         // One literal cannot repeatedly rescan a missing competitor. Its
         // line-local count calls should stop at the current line boundary.
         if (self.literal_set == null or self.entries.len == 1 or self.entries.len > 16) return null;
@@ -761,12 +822,21 @@ pub const Matcher = struct {
         defer if (fixed) |bytes| self.allocator.free(bytes);
         var scan_literal: ?Literal = if (fixed) |bytes| try Literal.init(self.allocator, bytes, false) else null;
         errdefer if (scan_literal) |*literal| literal.deinit();
+        const alternatives = if (scan_literal == null and !source_assertion) try metadata.fixedAlternatives(self.allocator, regex.program, self.options.word or self.options.whole_line) else null;
+        errdefer if (alternatives) |owned| owned.deinit(self.allocator);
+        const scan_alternatives = if (alternatives) |owned| blk: {
+            const set = try self.allocator.create(LiteralSet);
+            set.* = LiteralSet.initOwned(self.allocator, owned.items, false);
+            break :blk set;
+        } else null;
+        errdefer if (scan_alternatives) |set| self.allocator.destroy(set);
         const captures = try regexz.Captures.init(self.allocator, regex.program);
         return .{
             .regex = regex,
             .captures = captures,
             .source_literal = source_literal,
             .scan_literal = scan_literal,
+            .scan_alternatives = scan_alternatives,
             .allows_byte_matches = lowered.byte_mode,
             .metadata_instruction_limit = metadata_limit,
             .metadata_main = metadata_main,

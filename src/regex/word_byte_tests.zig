@@ -1019,3 +1019,79 @@ test "byte Unicode fixed batches and repeat signatures require no allocation aft
     try std.testing.expectEqual(initialized, failing.alloc_index);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, fixedBatchAllocationScenario, .{});
 }
+
+test "byte Unicode literal window counts preserve public word rejection and raw continuation spans" {
+    const Case = struct { pattern: []const u8, input: []const u8, options: matcher_mod.Options = .{} };
+    for ([_]Case{
+        .{ .pattern = "aa", .input = "a" ** 193 },
+        .{ .pattern = "(?P<body>aba)", .input = ("ab" ** 96) ++ "a" },
+        .{ .pattern = "(?-u:(?P<byte>\\xC3))", .input = "é " ** 64 },
+        .{ .pattern = "(?-u:(?P<byte>\\xA9))", .input = "é " ** 64 },
+        .{ .pattern = "(?u:(?P<cat>猫))", .input = "猫 " ** 64, .options = .{ .word = true } },
+        .{ .pattern = "(?-u:(?P<byte>\\xFF))", .input = " \xff " ** 64, .options = .{ .word = true } },
+        .{ .pattern = "aBa", .input = "ABA aba aBa " ** 32, .options = .{ .unicode = false, .case_insensitive = true } },
+        .{ .pattern = "(?P<line>a)", .input = "a\nab\na\n" ** 32, .options = .{ .whole_line = true } },
+    }) |case| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{case.pattern}, case.options);
+        defer matcher.deinit();
+        for ([_]usize{ 0, 1, 31, 32, 127, 128, case.input.len }) |start| {
+            const expected = try countFixedByFind(&matcher, case.input, start);
+            try std.testing.expectEqual(@as(?u64, expected), try matcher.countFixedOccurrences(case.input, start, true, null));
+            try std.testing.expectEqual(@as(?u64, expected), try matcher.countFixedOccurrences(case.input, start, false, null));
+        }
+    }
+    var input: [96]u8 = @splat(' ');
+    @memcpy(input[30..34], "a!!!");
+    var word = try Matcher.init(std.testing.allocator, &.{"(?-u:(?P<body>!!))"}, .{ .word = true });
+    defer word.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try word.countFixedOccurrences(&input, 0, false, null));
+    const matched = (try word.findCaptures(&input, 0)).?;
+    try std.testing.expectEqual(Span{ .start = 32, .end = 34 }, matched.span);
+    try std.testing.expectEqualStrings("!!", matched.namedGroup("body").?);
+}
+
+test "byte Unicode finite literal branches preserve inner priority captures and line counting" {
+    var matcher = try Matcher.init(std.testing.allocator, &.{"(?-u:(?P<short>a)|(?P<long>ab)|(?u:(?P<cat>猫)))"}, .{ .word = true });
+    defer matcher.deinit();
+    try std.testing.expect(matcher.canCountFixedInLine());
+    const input = "ab 猫 a";
+    const long = (try matcher.findCaptures(input, 0)).?;
+    try std.testing.expectEqual(Span{ .start = 0, .end = 2 }, long.span);
+    try std.testing.expect(long.namedGroup("short") == null);
+    try std.testing.expectEqualStrings("ab", long.namedGroup("long").?);
+    try std.testing.expect(long.namedGroup("cat") == null);
+    const cat = (try matcher.findCaptures(input, 2)).?;
+    try std.testing.expectEqualStrings("猫", cat.namedGroup("cat").?);
+    try std.testing.expect(cat.namedGroup("long") == null);
+    try std.testing.expectEqual(@as(?u64, 3), try matcher.countFixedOccurrences(input, 0, false, null));
+    for ([_][]const u8{ "(?-u:(\\xC3)|(?u:(é)))", "(?-u:(?u:(é))|(\\xC3))" }, 0..) |pattern, index| {
+        var bytes = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer bytes.deinit();
+        try std.testing.expect(bytes.canCountFixedInLine());
+        try std.testing.expectEqual(Span{ .start = 0, .end = if (index == 0) 1 else 2 }, (try bytes.find("é", 0)).?);
+    }
+    var empty_first = try Matcher.init(std.testing.allocator, &.{"(?:|ab)"}, .{});
+    defer empty_first.deinit();
+    try std.testing.expectEqual(@as(?u64, 2), try empty_first.countFixedOccurrences("ab", 0, false, null));
+    try std.testing.expectEqual(@as(?u64, 3), try empty_first.countFixedOccurrences("ab", 0, true, null));
+    var consuming_first = try Matcher.init(std.testing.allocator, &.{"(?:ab|)"}, .{});
+    defer consuming_first.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try consuming_first.countFixedOccurrences("ab", 0, true, null));
+    for ([_][]const u8{ "(?:a+|b)", "(?:a|b)\\b", "(?:a|b)$", "(?:[xyz]*|b)" }) |pattern| {
+        var variable = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer variable.deinit();
+        try std.testing.expect(!variable.canCountFixedInLine());
+    }
+}
+
+fn finiteLiteralAllocationScenario(allocator: std.mem.Allocator) !void {
+    var matcher = try Matcher.init(allocator, &.{"(?-u:(?P<byte>\\xFF)|needle7|(?u:(?P<cat>猫)))"}, .{ .word = true });
+    defer matcher.deinit();
+    try std.testing.expect(matcher.canCountFixedInLine());
+    try std.testing.expectEqual(@as(?u64, 3), try matcher.countFixedOccurrences(" \xff needle7 猫 ", 0, false, null));
+    try std.testing.expectEqualStrings("\xff", (try matcher.findCaptures(" \xff needle7 猫 ", 0)).?.namedGroup("byte").?);
+}
+
+test "byte Unicode finite literal branches release owned alternatives and capture replay failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, finiteLiteralAllocationScenario, .{});
+}
