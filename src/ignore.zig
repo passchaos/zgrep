@@ -50,6 +50,11 @@ pub const Ignore = struct {
     ignore_file_case_insensitive: bool = false,
     files: std.ArrayList(File) = .empty,
     rules: std.ArrayList(Rule) = .empty,
+    /// Literal basename rules indexed by pattern, so rule-dense trees do not
+    /// compare every rule against every entry. Values keep every index (a name
+    /// may be redefined by a deeper scope); matching merges them with the
+    /// remaining rules in descending index order.
+    literal_index: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
 
     const File = struct {
         storage: *Storage,
@@ -97,6 +102,10 @@ pub const Ignore = struct {
         negated: bool,
         directory_only: bool,
         basename_only: bool,
+        /// Pattern has no glob metacharacter and no path separator.
+        literal_basename: bool = false,
+        /// Literal basename rule stored in `literal_index` (case-sensitive).
+        literal_indexed: bool = false,
     };
 
     pub fn init(allocator: std.mem.Allocator) Ignore {
@@ -110,21 +119,39 @@ pub const Ignore = struct {
     /// and support its final free on the thread releasing the last reference.
     pub fn clone(self: *const Ignore, allocator: std.mem.Allocator) !Ignore {
         var snapshot = Ignore.init(allocator);
-        errdefer snapshot.files.deinit(allocator);
-        errdefer snapshot.rules.deinit(allocator);
+        var retained: usize = 0;
+        errdefer {
+            for (snapshot.files.items[0..retained]) |file| file.storage.release();
+            snapshot.deinitLiteralIndex();
+            snapshot.literal_index.deinit(allocator);
+            snapshot.rules.deinit(allocator);
+            snapshot.files.deinit(allocator);
+        }
         try snapshot.files.appendSlice(allocator, self.files.items);
         try snapshot.rules.appendSlice(allocator, self.rules.items);
         // No references are acquired until all fallible work is complete.
         for (snapshot.files.items) |file| file.storage.retain();
+        retained = snapshot.files.items.len;
         snapshot.ignore_file_case_insensitive = self.ignore_file_case_insensitive;
+        for (snapshot.rules.items, 0..) |rule, index| {
+            if (rule.literal_indexed) try snapshot.addLiteralRule(index, rule.pattern);
+        }
         return snapshot;
     }
 
     pub fn deinit(self: *Ignore) void {
         self.restore(0);
+        self.deinitLiteralIndex();
+        self.literal_index.deinit(self.allocator);
         self.rules.deinit(self.allocator);
         self.files.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    fn deinitLiteralIndex(self: *Ignore) void {
+        var values = self.literal_index.valueIterator();
+        while (values.next()) |list| list.deinit(self.allocator);
+        self.literal_index.clearRetainingCapacity();
     }
 
     /// An opaque stack position. Save before adding a directory's ignore files.
@@ -138,9 +165,43 @@ pub const Ignore = struct {
         std.debug.assert(position <= self.files.items.len);
         while (self.files.items.len > position) {
             const file = self.files.pop().?;
-            self.rules.shrinkRetainingCapacity(file.first_rule);
+            self.removeLiteralRules(file.first_rule);
             file.storage.release();
         }
+    }
+
+    fn addLiteralRule(self: *Ignore, index: usize, pattern: []const u8) !void {
+        const entry = try self.literal_index.getOrPut(self.allocator, pattern);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(self.allocator, @intCast(index));
+    }
+
+    /// Drop literal-index entries for rules at or after `first_rule`, then
+    /// shrink the rule list. Indices were appended in order, so each matching
+    /// name list loses its last entry.
+    fn removeLiteralRules(self: *Ignore, first_rule: usize) void {
+        const limit = @min(first_rule, self.rules.items.len);
+        var i = self.rules.items.len;
+        while (i > limit) {
+            i -= 1;
+            const rule = self.rules.items[i];
+            if (!rule.literal_indexed) continue;
+            if (self.literal_index.getEntry(rule.pattern)) |entry| {
+                const list = entry.value_ptr;
+                if (list.items.len == 0) {
+                    var removed = self.literal_index.fetchRemove(rule.pattern).?;
+                    removed.value.deinit(self.allocator);
+                } else {
+                    std.debug.assert(list.items[list.items.len - 1] == i);
+                    _ = list.pop();
+                    if (list.items.len == 0) {
+                        var removed = self.literal_index.fetchRemove(rule.pattern).?;
+                        removed.value.deinit(self.allocator);
+                    }
+                }
+            }
+        }
+        self.rules.shrinkRetainingCapacity(limit);
     }
 
     /// Add a conventional .ignore file. Both buffers are copied. Use
@@ -171,7 +232,7 @@ pub const Ignore = struct {
         const storage = try Storage.create(self.allocator, contents, base);
         errdefer storage.release();
         const first_rule = self.rules.items.len;
-        errdefer self.rules.shrinkRetainingCapacity(first_rule);
+        errdefer self.removeLiteralRules(first_rule);
 
         var lines = std.mem.splitScalar(u8, storage.contents, '\n');
         var first_line = true;
@@ -229,7 +290,14 @@ pub const Ignore = struct {
                 .negated = negated,
                 .directory_only = directory_only,
                 .basename_only = !anchored and std.mem.indexOfScalar(u8, line, '/') == null,
+                .literal_basename = !anchored and std.mem.indexOfScalar(u8, line, '/') == null and
+                    std.mem.indexOfAny(u8, line, "\\*?[]{}") == null,
+                .literal_indexed = !anchored and std.mem.indexOfScalar(u8, line, '/') == null and
+                    std.mem.indexOfAny(u8, line, "\\*?[]{}") == null and
+                    !self.sourceCaseInsensitive(source),
             });
+            const rule_index = self.rules.items.len - 1;
+            if (self.rules.items[rule_index].literal_indexed) try self.addLiteralRule(rule_index, line);
         }
         try self.files.append(self.allocator, .{
             .storage = storage,
@@ -279,10 +347,28 @@ pub const Ignore = struct {
         if (path.len == 0) return .none;
         var best: ?Rule = null;
         var decision: Decision = .none;
-        var i = self.rules.items.len;
-        while (i > 0) {
-            i -= 1;
-            const rule = self.rules.items[i];
+        const basename = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
+        const use_index = !self.ignore_file_case_insensitive;
+        const literal_list: ?[]const u32 = if (use_index)
+            (if (self.literal_index.get(basename)) |list| list.items else null)
+        else
+            null;
+        var literal_cursor: usize = if (literal_list) |list| list.len else 0;
+        var rule_cursor = self.rules.items.len;
+        while (true) {
+            while (rule_cursor > 0 and use_index and self.rules.items[rule_cursor - 1].literal_indexed) rule_cursor -= 1;
+            var index: ?usize = if (rule_cursor > 0) rule_cursor - 1 else null;
+            if (literal_cursor > 0) {
+                const literal_index = literal_list.?[literal_cursor - 1];
+                if (index == null or literal_index > index.?) {
+                    index = literal_index;
+                    literal_cursor -= 1;
+                } else rule_cursor = index.?;
+            } else if (index) |r| {
+                rule_cursor = r;
+            }
+            const current = index orelse break;
+            const rule = self.rules.items[current];
             if (rule.directory_only and !is_dir) continue;
             if (filter_git and rule.source.isGit()) {
                 const root = git_base orelse continue;
@@ -302,7 +388,9 @@ pub const Ignore = struct {
             if (rule.basename_only) {
                 if (std.mem.lastIndexOfScalar(u8, candidate, '/')) |slash| candidate = candidate[slash + 1 ..];
             }
-            const matches = if (comptime @hasDecl(glob, "matchesWithOptions"))
+            const matches = if (rule.literal_indexed)
+                std.mem.eql(u8, rule.pattern, candidate)
+            else if (comptime @hasDecl(glob, "matchesWithOptions"))
                 glob.matchesWithOptions(rule.pattern, candidate, .{
                     .case_insensitive = self.sourceCaseInsensitive(rule.source),
                     .allow_unclosed_class = true,
@@ -910,4 +998,39 @@ test "independent snapshots clone mutate and deinit concurrently" {
         try std.testing.expect(!worker.live);
         try std.testing.expectEqual(@as(usize, 64), worker.completed);
     }
+}
+
+test "literal basename index preserves precedence negation scopes and checkpoints" {
+    var ignore = Ignore.init(std.testing.allocator);
+    defer ignore.deinit();
+    try ignore.addFile("*.txt\na.txt\n!a.txt\n", "/repo");
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/a.txt", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/b.txt", false));
+    // A deeper scope overrides the parent whitelist; restoring the checkpoint
+    // must also restore the literal-index state.
+    const checkpoint = ignore.checkpoint();
+    try ignore.addFile("a.txt\n", "/repo/child");
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/child/a.txt", false));
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/a.txt", false));
+    ignore.restore(checkpoint);
+    try std.testing.expectEqual(Decision.whitelist, ignore.matched("/repo/child/a.txt", false));
+    // A clone owns its own index and can add rules independently.
+    var snapshot = try ignore.clone(std.testing.allocator);
+    defer snapshot.deinit();
+    try snapshot.addFile("b.txt\n", "/repo");
+    try std.testing.expectEqual(Decision.ignore, snapshot.matched("/repo/b.txt", false));
+    try std.testing.expectEqual(Decision.ignore, ignore.matched("/repo/b.txt", false));
+    // Case-insensitive sources fall back to the original glob path.
+    var folded = Ignore.init(std.testing.allocator);
+    defer folded.deinit();
+    folded.ignore_file_case_insensitive = true;
+    try folded.addFile("A.TXT\n", "/repo");
+    try std.testing.expectEqual(Decision.ignore, folded.matched("/repo/a.txt", false));
+    try std.testing.expectEqual(Decision.ignore, folded.matched("/repo/A.TXT", false));
+    // Directory-only literal rules keep their type constraint through the index.
+    var directory = Ignore.init(std.testing.allocator);
+    defer directory.deinit();
+    try directory.addFile("cache/\n", "/repo");
+    try std.testing.expectEqual(Decision.ignore, directory.matched("/repo/cache", true));
+    try std.testing.expectEqual(Decision.none, directory.matched("/repo/cache", false));
 }

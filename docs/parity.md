@@ -28,7 +28,7 @@ Earlier reports remain separate from final evidence. The additional Rust regex m
 | Replacement and structured output | `-r` / `--replace`, capture references, `--json`, `--stats`, mode ordering and complete JSON/statistics contracts |
 | File names | Multiple paths, `--no-filename` / `-I`, `--with-filename` / `-H`, `-0` NUL filename delimiters |
 | Context and limits | `-A N`, `-B N`, `-C N`, `-m N`, `--context-separator`, `--no-context-separator`; overlapping context is emitted once |
-| Traversal | Directory recursion, `.gitignore` / `.ignore`, `-g GLOB`, `--hidden`, `--no-ignore`, `--files`, `-L` / `--follow`, explicit symlink paths |
+| Traversal | Directory recursion, `.gitignore` / `.ignore` (literal basename index), `-g GLOB`, `--hidden`, `--no-ignore`, `--files`, `-L` / `--follow`, explicit symlink paths |
 | Record handling | LF, CRLF, missing final newline, UTF-8 byte offsets, `-a`, `--crlf`, `--null-data`, `-U`, `--multiline-dotall` |
 | Encoding | UTF-8/UTF-16 BOM, `-E` / `--encoding`, `--no-encoding`, all 39 selectable WHATWG encodings and 222 labels, malformed bytes and decoder boundaries |
 | Thread and deterministic controls | `--color=never`, `--no-heading`, `-j1/2/4/0`, `RIPGREP_THREADS`, `--sort=path/none`, `--no-mmap`, `--mmap` |

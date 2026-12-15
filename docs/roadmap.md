@@ -14,7 +14,7 @@
 | ignore / gitignore、glob、隐藏文件、符号链接、类型与过滤 | 临时目录差分、祖先/全局规则、循环、错误继续、优先级 | 祖先/Git/worktree/global、完整231类型、来源优先级、brace/POSIX/字节glob与排序已实现，112项新增过滤差分通过；更多平台/复杂边界待验证 |
 | 可配置 printer、only-matching、替换、结构化事件/JSON | 与 grep-printer 结果差分，跨文件 context 和终止符 | 公共Standard/Json、捕获/替换与完整prefix上下文已实现；322项两级库单测、24项CLI单测及2093/1056/2096矩阵通过 |
 | 并行目录搜索和资源复用 | 串行/并行结果一致、错误/取消、压力测试 | searchRoots动态目录/文件队列、共享规则、复用、取消与文件块输出已实现；2512目录/1056输出/536stdout差分通过；stdout设备+inode排除复用fsz，显式根/stdin/files保留，1MiB目录门禁为061f9da版本证据 |
-| 超越 ripgrep 的性能 | 同机同 CPU、相同结果与工作量、至少 5 次交替测量、库和 CLI 两层 | 历史九项纯搜索及20组目录领先；本轮密集扫描40场景全部领先1.18–29.29倍，目录全部领先1.03–2.19倍；对前版一般正则13/目录12负样本保留，对604d1c3的14个负样本与单模式8个负样本均保留。冷缓存/规则密集/其他平台runtime仍待验证 |
+| 超越 ripgrep 的性能 | 同机同 CPU、相同结果与工作量、至少 5 次交替测量、库和 CLI 两层 | 历史九项纯搜索及20组目录领先；本轮密集扫描40场景全部领先1.18–29.29倍，目录全部领先1.03–2.19倍；对前版一般正则13/目录12负样本保留，对604d1c3的14个负样本与单模式8个负样本均保留。冷缓存（Linux ext4/NVMe）与规则密集目录已补固定 CPU 证据；其他文件系统/网络盘/其他平台runtime仍待验证 |
 
 ## 性能门禁
 
@@ -26,8 +26,8 @@
 
 ## 后续顺序
 
-1. 当前两级 366 项库、28 项 CLI 和共享 regexz 522 项单测通过；最终八套差分共 10033 项通过，含完整 596 项大输入与 2096 项正则。见 [原生正则验收](evidence/native-regex-validation.md) 与 [密集扫描验收](evidence/dense-search-validation.md)。Windows/macOS 编译链接通过，foreign runtime 继续补证。
+1. 当前两级 367 项库、28 项 CLI 和共享 regexz 522 项单测通过；最终八套差分共 10033 项通过，含完整 596 项大输入与 2096 项正则。见 [原生正则验收](evidence/native-regex-validation.md) 与 [密集扫描验收](evidence/dense-search-validation.md)。Windows/macOS 编译链接通过，foreign runtime 继续补证。
 2. 原生 byte/Unicode 正则使用 typed spans、UTF-8 suffix 共享和 Pike；编译前检查最终图的字节成本，缓存重复类；普通 nullable fallback 和 lazy rune DFA 的重复扫描已修。Rust 编译边界已补 u32 计数量词、16 MiB 源长度、249 层分组、动态 flag/class 栈、重复展开预检与 100 MiB NFA 接受代理；33/33 探针对照通过。编译临时内存峰值与 regex-automata 的逐字节等价仍未对齐。
-3. stdout 身份过滤与动态发现已完成，继续共享编译资源、扩大公共 printer 配置，并验证目录过滤的复杂边界与规则密集性能。
+3. stdout 身份过滤与动态发现已完成；规则密集 `.ignore` 已改为字面量哈希索引（单线程 1.46×），继续扩大公共 printer 配置与目录过滤复杂边界。
 4. 功能门禁通过后优化一般正则候选过滤、多模式、扫描/计数融合、目录调度与缓存，全部前后负样本继续保存。
 5. 扩展真实语料、冷缓存和库基准，逐项审核全部要求；证据不足时保持目标进行中。
