@@ -29,6 +29,17 @@ pub fn load(options: *Options, io: std.Io, failure: *Failure) !Loaded {
     errdefer loaded.deinit();
     if (options.mode == .files) return loaded;
     if (options.pattern_sources.items.len == 0) return error.MissingPattern;
+    if (options.pattern_sources.items.len == 1 and options.patterns.items.len == 1) {
+        switch (options.pattern_sources.items[0]) {
+            .pattern => |pattern| {
+                // Options already borrows this sole argument. Keep its array
+                // and slices, but also validate directly constructed sources.
+                if (!std.unicode.utf8ValidateSlice(pattern)) return error.InvalidPatternUtf8;
+                if (std.mem.eql(u8, options.patterns.items[0], pattern)) return loaded;
+            },
+            .file => {},
+        }
+    }
     var collected: std.ArrayList([]const u8) = .empty;
     errdefer collected.deinit(options.allocator);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -107,6 +118,99 @@ fn readValidated(allocator: std.mem.Allocator, reader: *std.Io.Reader, failure: 
         storage.writer.writeByte('\n') catch return error.OutOfMemory;
     }
     return storage.toOwnedSlice();
+}
+
+test "single pattern load keeps borrowed array and slices without allocating" {
+    for ([_][]const u8{ "", "alpha", "猫" }) |text| {
+        for ([_]bool{ false, true }) |distinct_source| {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var options: Options = .init(failing.allocator());
+            defer options.deinit();
+            var argument: [16]u8 = undefined;
+            var source_argument: [16]u8 = undefined;
+            @memcpy(argument[0..text.len], text);
+            @memcpy(source_argument[0..text.len], text);
+            try options.addPattern(argument[0..text.len]);
+            if (distinct_source) options.pattern_sources.items[0] = .{ .pattern = source_argument[0..text.len] };
+            const original = options.patterns;
+            const allocations = failing.alloc_index;
+            const resizes = failing.resize_index;
+            const allocated_bytes = failing.allocated_bytes;
+            const freed_bytes = failing.freed_bytes;
+            failing.fail_index = allocations;
+            failing.resize_fail_index = resizes;
+            var failure: Failure = .{ .path = "stale", .line = 7 };
+            {
+                var loaded = try load(&options, std.testing.io, &failure);
+                defer loaded.deinit();
+                try std.testing.expectEqual(@as(usize, 0), loaded.storage.items.len);
+                try std.testing.expectEqual(@as(usize, 0), loaded.storage.capacity);
+                try std.testing.expect(!loaded.stdin_consumed);
+            }
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(allocations, failing.alloc_index);
+            try std.testing.expectEqual(resizes, failing.resize_index);
+            try std.testing.expectEqual(allocated_bytes, failing.allocated_bytes);
+            try std.testing.expectEqual(freed_bytes, failing.freed_bytes);
+            try std.testing.expect(options.patterns.items.ptr == original.items.ptr);
+            try std.testing.expectEqual(original.capacity, options.patterns.capacity);
+            try std.testing.expectEqual(@as(usize, 1), options.patterns.items.len);
+            try std.testing.expect(options.patterns.items[0].ptr == argument[0..text.len].ptr);
+            try std.testing.expectEqualStrings(text, options.patterns.items[0]);
+            try std.testing.expectEqual(@as(?[]const u8, null), failure.path);
+            try std.testing.expectEqual(@as(?usize, null), failure.line);
+            if (text.len > 0) {
+                argument[0] = 'x';
+                try std.testing.expectEqual(@as(u8, 'x'), options.patterns.items[0][0]);
+            }
+        }
+    }
+}
+
+test "single pattern load rejects directly constructed invalid UTF8 without allocating" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var options: Options = .init(failing.allocator());
+    defer options.deinit();
+    const invalid = "\xff";
+    try options.patterns.append(options.allocator, invalid);
+    try options.pattern_sources.append(options.allocator, .{ .pattern = invalid });
+    const original = options.patterns;
+    const allocations = failing.alloc_index;
+    failing.fail_index = allocations;
+    failing.resize_fail_index = failing.resize_index;
+    var failure: Failure = .{ .path = "stale", .line = 7 };
+    try std.testing.expectError(error.InvalidPatternUtf8, load(&options, std.testing.io, &failure));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(allocations, failing.alloc_index);
+    try std.testing.expect(options.patterns.items.ptr == original.items.ptr);
+    try std.testing.expectEqual(original.capacity, options.patterns.capacity);
+    try std.testing.expectEqualStrings(invalid, options.patterns.items[0]);
+    try std.testing.expectEqual(@as(?[]const u8, null), failure.path);
+    try std.testing.expectEqual(@as(?usize, null), failure.line);
+}
+
+test "single pattern load with different borrowed argument retains collection rollback" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var options: Options = .init(failing.allocator());
+    defer options.deinit();
+    try options.addPattern("original");
+    const replacement: []const u8 = "replacement";
+    options.pattern_sources.items[0] = .{ .pattern = replacement };
+    const original = options.patterns;
+    failing.fail_index = failing.alloc_index;
+    var failure: Failure = .{};
+    try std.testing.expectError(error.OutOfMemory, load(&options, std.testing.io, &failure));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(options.patterns.items.ptr == original.items.ptr);
+    try std.testing.expectEqual(original.capacity, options.patterns.capacity);
+    try std.testing.expectEqualStrings("original", options.patterns.items[0]);
+    failing.fail_index = std.math.maxInt(usize);
+    var loaded = try load(&options, std.testing.io, &failure);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), options.patterns.items.len);
+    try std.testing.expectEqualStrings(replacement, options.patterns.items[0]);
+    try std.testing.expect(options.patterns.items[0].ptr == replacement.ptr);
+    try std.testing.expectEqual(@as(usize, 0), loaded.storage.items.len);
 }
 
 test "pattern reader retains raw bytes and reports exact invalid line" {
