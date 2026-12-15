@@ -16,6 +16,21 @@ pub fn collect(allocator: std.mem.Allocator, io: std.Io, roots: []const []const 
     return list;
 }
 
+/// Streams discovered files through `sink` without retaining paths. The
+/// sink's `file` callback returns false to stop discovery early. Issues are
+/// reported through the same sink.
+pub fn collectStream(allocator: std.mem.Allocator, io: std.Io, roots: []const []const u8, options: types.Options, sink: types.Sink) !bool {
+    var list: types.FileList = .{ .allocator = allocator, .sink = sink };
+    errdefer list.deinit();
+    var context = try Context.init(allocator, io, options, &list);
+    defer context.deinit();
+    for (roots) |root| {
+        if (list.shouldStop()) break;
+        try context.runRoot(&list, root, null);
+    }
+    return list.stopped;
+}
+
 /// A directory task owns a stable ignore snapshot and ancestor chain. All
 /// borrowed configuration in Context must survive the final task join.
 pub const DirectoryTask = struct {
@@ -224,6 +239,27 @@ const Walker = struct {
                     const path = try std.fs.path.join(self.list.allocator, &.{ git_dir, "info/exclude" });
                     defer self.list.allocator.free(path);
                     try self.readIgnore(path, absolute, .git_exclude, true);
+                    // Git also honors a repository-local core.excludesFile
+                    // (`git config core.excludesFile ~/.ignore`); it shares
+                    // info/exclude's precedence.
+                    const config_path = try std.fs.path.join(self.list.allocator, &.{ git_dir, "config" });
+                    defer self.list.allocator.free(config_path);
+                    const contents = std.Io.Dir.cwd().readFileAlloc(self.io, config_path, self.list.allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    };
+                    if (contents) |text| {
+                        defer self.list.allocator.free(text);
+                        const home = if (self.options.environment) |environment| environment.get("HOME") else null;
+                        const exclude_path = git.parseExcludes(self.list.allocator, text, home) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => null,
+                        };
+                        if (exclude_path) |exclude| {
+                            defer self.list.allocator.free(exclude);
+                            try self.readIgnore(exclude, absolute, .git_exclude, true);
+                        }
+                    }
                 }
             }
         }

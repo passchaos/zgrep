@@ -9,6 +9,7 @@ pub const Sink = model.Sink;
 pub const IssueSink = model.IssueSink;
 pub const FileIdentity = model.FileIdentity;
 pub const collect = implementation.collect;
+pub const collectStream = implementation.collectStream;
 const Decision = implementation.Decision;
 const overridePath = implementation.overridePath;
 const overrideDecision = implementation.overrideDecision;
@@ -390,4 +391,55 @@ test "walker sorted traversal keeps root order and sorts directory components" {
     defer explicit.deinit();
     try std.testing.expectEqualStrings(z, explicit.paths.items[0]);
     try std.testing.expectEqualStrings(python, explicit.paths.items[1]);
+}
+
+test "walker collectStream stops when the sink declines a file" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try testFile(tmp.dir, "a.txt", "a\n");
+    try testFile(tmp.dir, "b.txt", "b\n");
+    try testFile(tmp.dir, "c.txt", "c\n");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const Context = struct {
+        seen: usize = 0,
+        fn file(raw: ?*anyopaque, _: []const u8) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.seen += 1;
+            return false;
+        }
+        fn issue(_: ?*anyopaque, _: Issue) anyerror!bool {
+            return true;
+        }
+    };
+    var context = Context{};
+    const stopped = try collectStream(allocator, std.testing.io, &.{root}, .{ .parents = false }, .{
+        .context = &context,
+        .file = Context.file,
+        .issue = Context.issue,
+    });
+    try std.testing.expect(stopped);
+    try std.testing.expectEqual(@as(usize, 1), context.seen);
+}
+
+test "walker honors a repository-local core.excludesFile" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    const exclude_path = try std.fs.path.join(allocator, &.{ root, "repo-ignore" });
+    defer allocator.free(exclude_path);
+    const config = try std.mem.concat(allocator, u8, &.{ "[core]\n\texcludesFile = ", exclude_path, "\n" });
+    defer allocator.free(config);
+    try testFile(tmp.dir, ".git/config", config);
+    try testFile(tmp.dir, "repo-ignore", "secret.txt\n");
+    try testFile(tmp.dir, "secret.txt", "needle\n");
+    try testFile(tmp.dir, "keep.txt", "needle\n");
+    var entries = try collect(allocator, std.testing.io, &.{root}, .{ .parents = false });
+    defer entries.deinit();
+    try std.testing.expect(!testHasPath(&entries, root, "secret.txt"));
+    try std.testing.expect(testHasPath(&entries, root, "keep.txt"));
 }
