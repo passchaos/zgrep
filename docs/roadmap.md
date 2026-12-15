@@ -26,8 +26,8 @@
 
 ## 后续顺序
 
-1. 当前两级 361 项库、28 项 CLI 和共享 regexz 521 项单测通过；最终八套差分共 10033 项通过，含完整 596 项大输入与 2096 项正则。见 [原生正则验收](evidence/native-regex-validation.md) 与 [密集扫描验收](evidence/dense-search-validation.md)。Windows/macOS 编译链接通过，foreign runtime 继续补证。
-2. 原生 byte/Unicode 正则使用 typed spans、UTF-8 suffix 共享和 Pike；编译前检查最终图的字节成本，缓存重复类；普通 nullable fallback 和 lazy rune DFA 的重复扫描已修。继续补源长度、u32 计数量词、logical AST nest 和编译内存限制。32 个有限探针发现的接受限制差距单独保留，不能将 native 默认 8192 或 zgrep 的 100 MiB 视为完整 Rust 限制对齐。
+1. 当前两级 366 项库、28 项 CLI 和共享 regexz 522 项单测通过；最终八套差分共 10033 项通过，含完整 596 项大输入与 2096 项正则。见 [原生正则验收](evidence/native-regex-validation.md) 与 [密集扫描验收](evidence/dense-search-validation.md)。Windows/macOS 编译链接通过，foreign runtime 继续补证。
+2. 原生 byte/Unicode 正则使用 typed spans、UTF-8 suffix 共享和 Pike；编译前检查最终图的字节成本，缓存重复类；普通 nullable fallback 和 lazy rune DFA 的重复扫描已修。Rust 编译边界已补 u32 计数量词、16 MiB 源长度、249 层分组、动态 flag/class 栈、重复展开预检与 100 MiB NFA 接受代理；33/33 探针对照通过。编译临时内存峰值与 regex-automata 的逐字节等价仍未对齐。
 3. stdout 身份过滤与动态发现已完成，继续共享编译资源、扩大公共 printer 配置，并验证目录过滤的复杂边界与规则密集性能。
 4. 功能门禁通过后优化一般正则候选过滤、多模式、扫描/计数融合、目录调度与缓存，全部前后负样本继续保存。
 5. 扩展真实语料、冷缓存和库基准，逐项审核全部要求；证据不足时保持目标进行中。

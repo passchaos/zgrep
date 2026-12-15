@@ -1,0 +1,5 @@
+Build Summary: 4/4 steps succeeded
+install cached
++- install zgrep cached
+   +- compile exe zgrep ReleaseFast native cached 6ms MaxRSS:40M
+      +- options cached

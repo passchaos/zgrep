@@ -16,6 +16,7 @@ test {
     _ = rust_syntax;
     _ = @import("regex/flag_tests.zig");
     _ = @import("regex/bridge_flag_tests.zig");
+    _ = @import("regex/rust_limits_tests.zig");
     _ = bridge_mod;
 }
 

@@ -129,6 +129,7 @@ pub fn lower(allocator: std.mem.Allocator, pattern: []const u8, options: Options
         .terminator = options.terminator,
     };
     errdefer engine.out.deinit(allocator);
+    defer engine.spill.deinit(allocator);
     try engine.run();
     if (engine.byte_mode and engine.extended_groups) return error.UnsupportedRegexFeature;
     return .{ .bytes = try engine.out.toOwnedSlice(allocator), .byte_mode = engine.byte_mode, .byte_mask = engine.byte_mask };
@@ -147,6 +148,7 @@ pub fn lowerBridged(allocator: std.mem.Allocator, pattern: []const u8, options: 
     };
     errdefer engine.out.deinit(allocator);
     errdefer engine.atoms.deinit(allocator);
+    defer engine.spill.deinit(allocator);
     try engine.run();
     if (engine.extended_groups) return error.UnsupportedRegexFeature;
     const bytes = try engine.out.toOwnedSlice(allocator);
@@ -168,6 +170,9 @@ const Lowerer = struct {
     state: State,
     terminator: u8,
     stack: [64]State = undefined,
+    /// States beyond the inline stack. Rust accepts 249 nested groups, so the
+    /// flag scope cannot keep its former 64-level ceiling.
+    spill: std.ArrayList(State) = .empty,
     depth: usize = 0,
     byte_mode: bool = false,
     extended_groups: bool = false,
@@ -187,8 +192,9 @@ const Lowerer = struct {
         try self.native(.{ .assertion = .{ .kind = kind, .terminator = self.terminator } });
     }
     fn push(self: *Lowerer) !void {
-        if (self.depth == self.stack.len) return error.RegexLimitExceeded;
-        self.stack[self.depth] = self.state;
+        if (self.depth < self.stack.len) {
+            self.stack[self.depth] = self.state;
+        } else try self.spill.append(self.allocator, self.state);
         self.depth += 1;
     }
     fn run(self: *Lowerer) !void {
@@ -248,13 +254,16 @@ const Lowerer = struct {
             if (byte == ')') {
                 if (self.depth == 0) return error.InvalidRegex;
                 self.depth -= 1;
-                self.state = self.stack[self.depth];
+                self.state = if (self.depth < self.stack.len)
+                    self.stack[self.depth]
+                else
+                    self.spill.items[self.depth - self.stack.len];
                 try self.out.append(self.allocator, byte);
                 at += 1;
                 continue;
             }
             if (byte == '[') {
-                const end = try classEnd(self.pattern, at, self.state.extended);
+                const end = try classEnd(self.allocator, self.pattern, at, self.state.extended);
                 var normalized: std.ArrayList(u8) = .empty;
                 defer normalized.deinit(self.allocator);
                 const text = if (self.state.extended) blk: {
@@ -793,38 +802,63 @@ fn skipExtended(text: []const u8, at: *usize) !bool {
     return whitespace;
 }
 
-fn classEnd(text: []const u8, begin: usize, extended: bool) !usize {
+/// Per-level class-leading-`]` state. Deeply nested classes spill past the
+/// inline marks so Rust's accepted nesting is not cut at 64 levels.
+const ClassMarks = struct {
+    inline_marks: [64]u2 = @splat(0),
+    spill: std.ArrayList(u2) = .empty,
+
+    fn get(self: *const ClassMarks, index: usize) u2 {
+        return if (index < self.inline_marks.len) self.inline_marks[index] else self.spill.items[index - self.inline_marks.len];
+    }
+    fn set(self: *ClassMarks, allocator: std.mem.Allocator, index: usize, value: u2) !void {
+        if (index < self.inline_marks.len) {
+            self.inline_marks[index] = value;
+            return;
+        }
+        const slot = index - self.inline_marks.len;
+        if (slot == self.spill.items.len) {
+            try self.spill.append(allocator, value);
+        } else self.spill.items[slot] = value;
+    }
+    fn deinit(self: *ClassMarks, allocator: std.mem.Allocator) void {
+        self.spill.deinit(allocator);
+    }
+};
+
+fn classEnd(allocator: std.mem.Allocator, text: []const u8, begin: usize, extended: bool) !usize {
     var depth: usize = 1;
     // Leading ] is literal, including after a class's initial ^. Keep this
     // state per nested class, after ignoring x whitespace/comments.
-    var beginnings: [64]u2 = @splat(0);
+    var marks: ClassMarks = .{};
+    defer marks.deinit(allocator);
     var at = begin + 1;
     while (at < text.len) {
         if (text[at] == '\\') {
-            beginnings[depth - 1] = 2;
+            try marks.set(allocator, depth - 1, 2);
             at += 1;
             if (at == text.len) return error.InvalidRegex;
             _ = try scalar(text, &at);
             continue;
         }
         if (extended and try skipExtended(text, &at)) continue;
-        if (text[at] == '^' and beginnings[depth - 1] == 0) {
-            beginnings[depth - 1] = 1;
+        if (text[at] == '^' and marks.get(depth - 1) == 0) {
+            try marks.set(allocator, depth - 1, 1);
             at += 1;
             continue;
         }
         if (text[at] == ']') {
-            if (beginnings[depth - 1] < 2) {
-                beginnings[depth - 1] = 2;
+            if (marks.get(depth - 1) < 2) {
+                try marks.set(allocator, depth - 1, 2);
             } else {
                 depth -= 1;
                 if (depth == 0) return at + 1;
             }
         }
-        beginnings[depth - 1] = 2;
+        try marks.set(allocator, depth - 1, 2);
         if (text[at] == '[') {
-            if (depth == beginnings.len) return error.RegexLimitExceeded;
-            beginnings[depth] = 0;
+            if (depth >= 1 << 20) return error.RegexLimitExceeded;
+            try marks.set(allocator, depth, 0);
             depth += 1;
         }
         at += 1;

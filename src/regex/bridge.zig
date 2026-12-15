@@ -12,16 +12,26 @@ pub const Options = struct {
     terminator: u8,
 };
 
-/// RG16 defaults to a 100 MiB NFA limit. Native IR is charged by regexz's
-/// actual instruction/range storage, with a separate count ceiling matching
-/// the serialized program format. Ordinary programs retain their limits.
+/// Rust regex-syntax accepts u32 counted repetitions, 249 source groups under
+/// RG's synthetic wrapper, and flat alternations far beyond the PCRE defaults.
+/// Resource limits stay finite: the native IR byte cap mirrors RG's 100 MiB
+/// NFA budget, and the same number bounds the estimated byte expansion of
+/// ordinary rune programs so compact rune IR does not accept repetitions that
+/// ripgrep's byte-expanded NFA rejects. Instruction/node counts are explicit
+/// policy bounds, not byte-identical to regex-automata's layout.
 pub fn compileLimits(native: bool) regexz.Limits {
-    const defaults: regexz.Limits = .{};
+    _ = native;
     return .{
+        .syntax = .rust,
         .unicode_perl_classes = true,
         .dollar_endonly = true,
-        .max_instructions = if (native) 1 << 20 else defaults.max_instructions,
-        .max_native_program_bytes = if (native) 100 * 1024 * 1024 else null,
+        .max_pattern_bytes = 16 * 1024 * 1024,
+        .max_nodes = 1 << 20,
+        .max_instructions = 1 << 24,
+        .max_native_program_bytes = 100 * 1024 * 1024,
+        .max_depth = 249,
+        .max_repeat = std.math.maxInt(u32),
+        .max_ranges = 1 << 16,
     };
 }
 
