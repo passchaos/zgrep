@@ -867,3 +867,155 @@ fn fixedScanAllocationScenario(allocator: std.mem.Allocator) !void {
 test "byte Unicode fixed IR scan frees literal descriptors cursors and capture replay on every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, fixedScanAllocationScenario, .{});
 }
+
+test "byte Unicode single fixed matchers keep direct discovery without duplicate scan sets" {
+    for ([_][]const u8{ "a", "猫", "" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect(matcher.scan_literal_set == null);
+        try std.testing.expect(matcher.literalCursor("a 猫") == null);
+    }
+    var literals = try Matcher.init(std.testing.allocator, &.{ "missing", "a" }, .{});
+    defer literals.deinit();
+    try std.testing.expect(literals.literal_set != null);
+    try std.testing.expect(literals.scan_literal_set == null);
+    var regular = try Matcher.init(std.testing.allocator, &.{"(?-u:(?P<body>foo))"}, .{ .word = true });
+    defer regular.deinit();
+    try std.testing.expect(regular.scan_literal_set == null);
+    try std.testing.expectEqualDeep(@as(?Span, .{ .start = 1, .end = 4 }), try regular.find(" foo ", 0));
+    try std.testing.expectEqualStrings("foo", (try regular.findCaptures(" foo ", 0)).?.namedGroup("body").?);
+}
+
+fn countFixedByFind(matcher: *Matcher, input: []const u8, start: usize) !u64 {
+    var count: u64 = 0;
+    var from = start;
+    while (from < input.len) {
+        const span = try matcher.find(input, from) orelse break;
+        try std.testing.expect(span.end > span.start);
+        count += 1;
+        from = span.end;
+    }
+    return count;
+}
+
+test "byte Unicode fixed occurrence batches equal public nonoverlapping span iteration" {
+    const Case = struct { pattern: []const u8, input: []const u8, options: matcher_mod.Options = .{} };
+    for ([_]Case{
+        .{ .pattern = "aa", .input = "aaaaa" },
+        .{ .pattern = "(?P<body>aa)", .input = "aaaaa" },
+        .{ .pattern = "(?-u:(?P<body>\\xC3))", .input = "é é" },
+        .{ .pattern = "(?-u:(?P<body>\\xA9))", .input = "é é" },
+        .{ .pattern = "(?u:(?P<cat>猫))", .input = "猫猫 猫 猫", .options = .{ .word = true } },
+        .{ .pattern = "(?-u:(?P<byte>\\xFF))", .input = "\xffx \xff \xff", .options = .{ .word = true } },
+        .{ .pattern = "(?P<line>a)", .input = "a\nab\na\n", .options = .{ .whole_line = true } },
+        .{ .pattern = "foo", .input = "FOO foo fOo", .options = .{ .unicode = false, .case_insensitive = true } },
+    }) |case| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{case.pattern}, case.options);
+        defer matcher.deinit();
+        for ([_]usize{ 0, 1, case.input.len, case.input.len + 1 }) |start| {
+            const expected = try countFixedByFind(&matcher, case.input, start);
+            for ([_]bool{ false, true }) |terminated| {
+                try std.testing.expectEqual(@as(?u64, expected), try matcher.countFixedOccurrences(case.input, start, terminated, null));
+            }
+        }
+    }
+}
+
+test "byte Unicode fixed occurrence batches reject variable modes and leave capture storage intact" {
+    for ([_][]const u8{ "", "(?-u:a*)", "(?P<value>a)\\b", "(?P<value>a)\\z" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect((try matcher.countFixedOccurrences("a a", 0, false, null)) == null);
+    }
+    var multiple = try Matcher.init(std.testing.allocator, &.{ "a", "b" }, .{});
+    defer multiple.deinit();
+    try std.testing.expect((try multiple.countFixedOccurrences("ab", 0, false, null)) == null);
+    var capture = try Matcher.init(std.testing.allocator, &.{"(?P<value>aa)"}, .{});
+    defer capture.deinit();
+    const first = (try capture.findCaptures("aaaa", 0)).?;
+    try std.testing.expectEqual(@as(usize, 0), first.slots[2]);
+    try std.testing.expectEqual(@as(?u64, 2), try capture.countFixedOccurrences("aaaa", 0, false, null));
+    try std.testing.expectEqual(@as(usize, 0), first.slots[2]);
+    var token: searcher_mod.CancellationToken = .init;
+    token.cancel();
+    try std.testing.expectEqual(@as(?u64, 0), try capture.countFixedOccurrences("aaaa", 0, false, &token));
+}
+
+test "byte Unicode single-set repeat signatures expose actual greedy and lazy IR sets" {
+    const Case = struct { pattern: []const u8, kind: @FieldType(Matcher.SingleSetRepeat, "kind"), byte_mode: bool };
+    for ([_]Case{
+        .{ .pattern = "a*", .kind = .greedy_star, .byte_mode = false },
+        .{ .pattern = "\\w*", .kind = .greedy_star, .byte_mode = false },
+        .{ .pattern = "(?-u:[a-z]*)", .kind = .greedy_star, .byte_mode = true },
+        .{ .pattern = "\\w+?", .kind = .lazy_plus, .byte_mode = false },
+        .{ .pattern = "[xyz]+?", .kind = .lazy_plus, .byte_mode = false },
+        .{ .pattern = "[xyz][xyz]*?", .kind = .lazy_plus, .byte_mode = false },
+        .{ .pattern = "(?-u:[a-z]+?)", .kind = .lazy_plus, .byte_mode = true },
+        .{ .pattern = "(?-u:[xyz][xyz]*?)", .kind = .lazy_plus, .byte_mode = true },
+    }) |case| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{case.pattern}, .{});
+        defer matcher.deinit();
+        const repeat = matcher.singleSetRepeat().?;
+        try std.testing.expectEqual(case.kind, repeat.kind);
+        try std.testing.expectEqual(case.byte_mode, repeat.byte_mode);
+        const member: u8 = if (std.mem.indexOf(u8, case.pattern, "xyz") != null) 'x' else 'a';
+        try std.testing.expect(repeat.set.matches(member));
+        try std.testing.expect(!repeat.set.matches('!'));
+        const expected: Span = .{ .start = 0, .end = if (case.kind == .greedy_star) 3 else 1 };
+        const input = [_]u8{ member, member, member, '!' };
+        try std.testing.expectEqualDeep(@as(?Span, expected), try matcher.find(&input, 0));
+    }
+    var unicode = try Matcher.init(std.testing.allocator, &.{"\\w*"}, .{});
+    defer unicode.deinit();
+    const repeat = unicode.singleSetRepeat().?;
+    try std.testing.expectEqual(@as(?usize, 3), repeat.set.matchAdvance("猫", 0));
+    var nul = try Matcher.init(std.testing.allocator, &.{"[\\s\\S]*"}, .{ .terminator = 0 });
+    defer nul.deinit();
+    try std.testing.expect(!nul.singleSetRepeat().?.set.matches(0));
+    try std.testing.expect(nul.singleSetRepeat().?.set.matches('\n'));
+}
+
+test "byte Unicode single-set repeat signatures refuse assertions captures tails and mode overrides" {
+    for ([_][]const u8{ "a", "[a-z]", "a*b", "a*\\b", "^a*", "(a*)", "[xyz][xy]*?", "[xyz]{2,}?" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect(matcher.singleSetRepeat() == null);
+    }
+    for ([_]matcher_mod.Options{ .{ .word = true }, .{ .whole_line = true } }) |options| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{"a*"}, options);
+        defer matcher.deinit();
+        try std.testing.expect(matcher.singleSetRepeat() == null);
+    }
+    var matcher = try Matcher.init(std.testing.allocator, &.{"a*"}, .{});
+    defer matcher.deinit();
+    matcher.entries[0].regular.regex.limits.longest = true;
+    try std.testing.expect(matcher.singleSetRepeat() == null);
+    matcher.entries[0].regular.regex.limits.longest = false;
+    matcher.entries[0].regular.regex.program.notempty = true;
+    try std.testing.expect(matcher.singleSetRepeat() == null);
+    matcher.entries[0].regular.regex.program.notempty = false;
+    matcher.entries[0].regular.regex.program.notempty_atstart = true;
+    try std.testing.expect(matcher.singleSetRepeat() == null);
+}
+
+fn fixedBatchAllocationScenario(allocator: std.mem.Allocator) !void {
+    var matcher = try Matcher.init(allocator, &.{"(?-u:(?P<body>foo))"}, .{ .word = true });
+    defer matcher.deinit();
+    try std.testing.expect(matcher.scan_literal_set == null);
+    try std.testing.expectEqual(@as(?u64, 2), try matcher.countFixedOccurrences("foo foo", 0, false, null));
+    try std.testing.expectEqualStrings("foo", (try matcher.findCaptures("foo foo", 0)).?.namedGroup("body").?);
+    var star = try Matcher.init(allocator, &.{"a*"}, .{});
+    defer star.deinit();
+    try std.testing.expect(star.singleSetRepeat() != null);
+}
+
+test "byte Unicode fixed batches and repeat signatures require no allocation after initialization" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var matcher = try Matcher.init(failing.allocator(), &.{"(?-u:(?P<body>foo))"}, .{ .word = true });
+    defer matcher.deinit();
+    const initialized = failing.alloc_index;
+    failing.fail_index = initialized;
+    try std.testing.expectEqual(@as(?u64, 2), try matcher.countFixedOccurrences("foo foo", 0, true, null));
+    try std.testing.expectEqual(initialized, failing.alloc_index);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, fixedBatchAllocationScenario, .{});
+}

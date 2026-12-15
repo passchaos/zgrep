@@ -3,6 +3,72 @@
 const std = @import("std");
 const regexz = @import("regexz");
 
+/// Borrowed set of a pure single-atom repetition. The matcher owns its ranges.
+pub const SetRepeat = struct {
+    set: regexz.model.Set,
+    byte_mode: bool,
+    kind: enum { greedy_star, lazy_plus },
+};
+
+/// Recognize only a complete repetition with an assertion-free exit. Captures
+/// and source/CLI boundaries are excluded by the caller, not by syntax text.
+pub fn singleSetRepeat(program: regexz.Program) ?SetRepeat {
+    if (program.extended or program.capture_count != 0) return null;
+    const head = skipSaves(program, program.body) orelse return null;
+    switch (program.instructions[head]) {
+        .star => |star| {
+            if (!acceptTail(program, star.next)) return null;
+            return .{ .set = star.set, .byte_mode = false, .kind = .greedy_star };
+        },
+        .consume => |consume| {
+            const loop = skipSaves(program, consume.next) orelse return null;
+            if (program.instructions[loop] != .split) return null;
+            const split = program.instructions[loop].split;
+            if (split.alternation or split.progress != null or !acceptTail(program, split.left)) return null;
+            const body = skipSaves(program, split.right) orelse return null;
+            if (program.instructions[body] != .consume) return null;
+            const repeated = program.instructions[body].consume;
+            if (repeated.byte_mode != consume.byte_mode or (skipSaves(program, repeated.next) orelse return null) != loop) return null;
+            if (body != head and !sameSet(consume.set, repeated.set)) return null;
+            return .{ .set = consume.set, .byte_mode = consume.byte_mode, .kind = .lazy_plus };
+        },
+        .split => |split| {
+            // Native byte stars use a consume/back-edge rather than .star.
+            if (split.alternation or split.progress != null or !acceptTail(program, split.right)) return null;
+            const body = skipSaves(program, split.left) orelse return null;
+            if (program.instructions[body] != .consume) return null;
+            const consume = program.instructions[body].consume;
+            if ((skipSaves(program, consume.next) orelse return null) != head) return null;
+            return .{ .set = consume.set, .byte_mode = consume.byte_mode, .kind = .greedy_star };
+        },
+        else => return null,
+    }
+}
+
+fn skipSaves(program: regexz.Program, start: usize) ?usize {
+    var index = start;
+    for (0..program.instructions.len) |_| switch (program.instructions[index]) {
+        .save => |save| {
+            if (save.slot > 1) return null;
+            index = save.next;
+        },
+        else => return index,
+    };
+    return null;
+}
+
+fn acceptTail(program: regexz.Program, start: usize) bool {
+    const index = skipSaves(program, start) orelse return false;
+    return program.instructions[index] == .accept;
+}
+
+fn sameSet(a: regexz.model.Set, b: regexz.model.Set) bool {
+    if (a.ascii_only != b.ascii_only or a.ascii[0] != b.ascii[0] or a.ascii[1] != b.ascii[1] or a.ranges.len != b.ranges.len) return false;
+    if (a.ranges.ptr == b.ranges.ptr) return true;
+    for (a.ranges, b.ranges) |x, y| if (x.first != y.first or x.last != y.last) return false;
+    return true;
+}
+
 /// Extract only a fixed, single-path body from compiled instructions. Source
 /// assertions are rejected by the caller; these permitted assertions belong
 /// solely to the CLI word/whole-line wrappers. Captures remain in the regex.

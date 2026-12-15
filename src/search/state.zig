@@ -227,6 +227,12 @@ fn occurrences(matcher: *Matcher, input: []const u8, start: usize, cached_first:
     // an unterminated line. Preserve the selected-line minimum of one.
     if (count_only and matcher.matchesEmptyEverywhere())
         return @max(@as(u64, 1), @as(u64, @intCast(input.len - start)) + @intFromBool(terminated));
+    if (count_only) {
+        if (try matcher.countFixedOccurrences(input, start, terminated, cancellation)) |count|
+            return @max(@as(u64, 1), count);
+        if (matcher.singleSetRepeat()) |repeat|
+            return countSetOccurrences(repeat, input, start, terminated, cancellation);
+    }
     // Summary counting gives every selected line at least one occurrence,
     // even when prefix-aware rediscovery finds no printable submatch.
     const first = cached_first orelse (try matcher.find(input, start) orelse return 1);
@@ -244,6 +250,35 @@ fn occurrences(matcher: *Matcher, input: []const u8, start: usize, cached_first:
         from = if (span.end > span.start) span.end else span.end + 1;
     }
     return count;
+}
+
+fn countSetOccurrences(repeat: anytype, input: []const u8, start: usize, terminated: bool, cancellation: ?*const types.CancellationToken) u64 {
+    var count: u64 = 0;
+    var at = start;
+    var final_run = false;
+    var next_cancel_check = if (cancellation != null) start else std.math.maxInt(usize);
+    while (at < input.len) {
+        if (at >= next_cancel_check) {
+            if (cancellation.?.isCanceled()) break;
+            next_cancel_check = at +| 4096;
+        }
+        const next: ?usize = if (repeat.byte_mode or repeat.set.ascii_only)
+            (if (repeat.set.matches(input[at])) at + 1 else null)
+        else
+            repeat.set.matchAdvance(input, at);
+        final_run = next != null;
+        if (repeat.kind == .lazy_plus) {
+            if (final_run) count += 1;
+        } else {
+            // A greedy nullable set run contributes one consuming span;
+            // its following empty span is suppressed. Those contributions
+            // cancel except when the consuming run reaches content EOF.
+            if (!final_run) count += 1;
+        }
+        at = next orelse at + 1;
+    }
+    if (repeat.kind == .greedy_star and (final_run or (terminated and at == input.len))) count += 1;
+    return @max(@as(u64, 1), count);
 }
 
 test "empty count shortcut preserves RG byte positions CRLF NUL and physical EOF" {
@@ -336,4 +371,99 @@ test "empty count shortcut retains constrained matching and already canceled beh
     const canceled = try Searcher.init(std.testing.allocator, .{ .count_matches = true, .cancellation = &cancellation }).searchDecodedSlice(&matcher, "aaa", null);
     try std.testing.expect(canceled.stopped);
     try std.testing.expectEqual(@as(u64, 0), canceled.matches);
+}
+
+test "single-set counts preserve greedy suppression lazy scalars and RG invalid byte positions" {
+    const Searcher = @import("../searcher.zig").Searcher;
+    const Noop = struct {
+        fn emit(_: ?*anyopaque, _: types.Event) !bool {
+            return true;
+        }
+    };
+    for ([_]struct { pattern: []const u8, input: []const u8, matches: u64 }{
+        .{ .pattern = "[xyz]*", .input = "x ", .matches = 1 },
+        .{ .pattern = "[xyz]*", .input = " x", .matches = 2 },
+        .{ .pattern = "[xyz]*", .input = "xx xx\n", .matches = 2 },
+        .{ .pattern = "[xyz]*", .input = "xxxx", .matches = 1 },
+        .{ .pattern = "[xyz]*", .input = "\n", .matches = 1 },
+        .{ .pattern = "[xyz]*", .input = "é 猫2é\n", .matches = 10 },
+        .{ .pattern = "[xyz]*", .input = "\xffx\x80y", .matches = 3 },
+        .{ .pattern = "[xyz]*", .input = "xx\r\n", .matches = 2 },
+        .{ .pattern = "[xyz]+?", .input = "xx xx\n", .matches = 4 },
+        .{ .pattern = "[xyz]+?", .input = "é 猫2é\n", .matches = 0 },
+        .{ .pattern = "[xyz]+?", .input = "\xffx\x80y", .matches = 2 },
+        .{ .pattern = "\\p{L}*", .input = "é 猫2é\n", .matches = 3 },
+        .{ .pattern = "\\p{L}*", .input = "\xffx\x80y", .matches = 3 },
+        .{ .pattern = "\\p{L}+?", .input = "é 猫2é\n", .matches = 3 },
+        .{ .pattern = "\\p{L}+?", .input = "\xffx\x80y", .matches = 2 },
+    }) |case| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{case.pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect(matcher.singleSetRepeat() != null);
+        const searcher = Searcher.init(std.testing.allocator, .{ .count_matches = true, .bom_sniffing = false });
+        const counted = try searcher.searchDecodedSlice(&matcher, case.input, null);
+        const enumerated = try searcher.searchDecodedSlice(&matcher, case.input, .{ .context = null, .emit = Noop.emit });
+        try std.testing.expectEqualDeep(enumerated, counted);
+        try std.testing.expectEqual(case.matches, counted.matches);
+        for ([_]usize{ 1, 3, 11 }) |chunk| {
+            var reader = std.Io.Reader.fixed(case.input);
+            try std.testing.expectEqualDeep(counted, try searcher.searchReader(&matcher, &reader, .{ .buffer_size = chunk }, null));
+        }
+    }
+}
+
+test "single-set counts retain CRLF NUL limits source constraints and selected-line semantics" {
+    const Searcher = @import("../searcher.zig").Searcher;
+    const Noop = struct {
+        fn emit(_: ?*anyopaque, _: types.Event) !bool {
+            return true;
+        }
+    };
+    for ([_][]const u8{ "[xyz]*", "[xyz]+?", "(?-u:[xyz]*)" }) |pattern| {
+        for ([_]types.Options{
+            .{ .count_matches = true, .crlf = true },
+            .{ .count_matches = true, .terminator = 0 },
+            .{ .count_matches = true, .max_count = 1, .after_context = 1 },
+            .{ .count_matches = true, .invert = true },
+        }) |options| {
+            var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{ .crlf = options.crlf, .terminator = options.terminator });
+            defer matcher.deinit();
+            const searcher = Searcher.init(std.testing.allocator, options);
+            const input = "xx\r\n \n\xffxy\x00z";
+            try std.testing.expectEqualDeep(
+                try searcher.searchDecodedSlice(&matcher, input, .{ .context = null, .emit = Noop.emit }),
+                try searcher.searchDecodedSlice(&matcher, input, null),
+            );
+        }
+    }
+    for ([_][]const u8{ "[xyz]*$", "([xyz]*)", "[xyz]{2,}", "[xyz]+" }) |pattern| {
+        var matcher = try Matcher.init(std.testing.allocator, &.{pattern}, .{});
+        defer matcher.deinit();
+        try std.testing.expect(matcher.singleSetRepeat() == null);
+    }
+}
+
+test "single-set counts preserve complete four MiB run work in slice and reader paths" {
+    const Searcher = @import("../searcher.zig").Searcher;
+    const allocator = std.testing.allocator;
+    const size = 4 * 1024 * 1024;
+    const input = try allocator.alloc(u8, size);
+    defer allocator.free(input);
+    for ([_]bool{ false, true }) |continuous| {
+        for (input, 0..) |*byte, index| byte.* = if (continuous or index % 128 < 64) 'x' else ' ';
+        for ([_]struct { pattern: []const u8, expected: u64 }{
+            .{ .pattern = "(?:(?:[xyz]+)*)*", .expected = if (continuous) 1 else size / 2 },
+            .{ .pattern = "(?:(?:[xyz]+?)+?)+?", .expected = if (continuous) size else size / 2 },
+        }) |case| {
+            var matcher = try Matcher.init(allocator, &.{case.pattern}, .{});
+            defer matcher.deinit();
+            try std.testing.expect(matcher.singleSetRepeat() != null);
+            const searcher = Searcher.init(allocator, .{ .count_matches = true, .bom_sniffing = false });
+            const slice = try searcher.searchDecodedSlice(&matcher, input, null);
+            try std.testing.expectEqual(case.expected, slice.matches);
+            try std.testing.expectEqual(@as(u64, 1), slice.matched_lines);
+            var reader = std.Io.Reader.fixed(input);
+            try std.testing.expectEqualDeep(slice, try searcher.searchReader(&matcher, &reader, .{ .buffer_size = 4096 }, null));
+        }
+    }
 }

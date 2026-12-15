@@ -69,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
 | `cli/` | 参数、输出接线与错误报告 |
 | `tools/` | 与 ripgrep 的差分和交替顺序性能基准 |
 
-当前 Debug/ReleaseFast 各通过 343 项库单测与 27 项 CLI 单测，共享 regexz 各通过 517 项单测。最终冻结版本通过 2096 项正则、596 项大输入、2093 项核心搜索、244 项模式来源、1056 项并行输出、2512 项动态目录、536 项 stdout 身份与 900 项编码差分，共 10033 项，零失败。大输入保留完整 1/4 MiB 与全部计数，覆盖混合 byte/Unicode、captures、嵌套 greedy/lazy/nullable 与非法 UTF-8。原生字节正则复用 regexz 的 UTF-8 自动机和 ordered Pike 捕获；重复类共享展开，编译前核算有界 IR 成本，普通正则的重复 fallback 和 lazy DFA 成本也已修复。Windows/macOS 编译链接通过，runtime 证据来自 Linux。见 [原生正则验收](docs/evidence/native-regex-validation.md) 与 [密集扫描验收](docs/evidence/dense-search-validation.md)。
+当前 Debug/ReleaseFast 各通过 352 项库单测与 27 项 CLI 单测，共享 regexz 各通过 517 项单测。最终冻结版本通过 2096 项正则、596 项大输入、2093 项核心搜索、244 项模式来源、1056 项并行输出、2512 项动态目录、536 项 stdout 身份与 900 项编码差分，共 10033 项，零失败。大输入保留完整 1/4 MiB 与全部计数，覆盖混合 byte/Unicode、captures、嵌套 greedy/lazy/nullable 与非法 UTF-8。原生字节正则复用 regexz 的 UTF-8 自动机和 ordered Pike 捕获；重复类共享展开，编译前核算有界 IR 成本，普通正则的重复 fallback 和 lazy DFA 成本也已修复。Windows/macOS 编译链接通过，runtime 证据来自 Linux。见 [原生正则验收](docs/evidence/native-regex-validation.md) 、[密集扫描验收](docs/evidence/dense-search-validation.md) 与 [批量计数验收](docs/evidence/batch-count-validation.md)。
 
 [单模式启动优化](docs/evidence/single-source-startup.md) 单独保留其版本与全部正负样本。此前九项纯搜索与 20 组目录性能属于 [Rust pattern 阶段](docs/evidence/rust-pattern-validation.md)，对应的 14 个目录负样本继续保留。一般正则性能、Rust 编译限制适配、复杂 ignore、冷缓存及其他平台 runtime 继续推进，整体目标保持 active。
 

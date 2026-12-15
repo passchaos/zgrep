@@ -10,6 +10,7 @@ const unicode_flags = @import("regex/unicode_flags.zig");
 const rust_syntax = @import("regex/rust_syntax.zig");
 const metadata = @import("regex/metadata.zig");
 const bridge_mod = @import("regex/bridge.zig");
+const CancellationToken = @import("search/types.zig").CancellationToken;
 test {
     _ = @import("regex/word_byte_tests.zig");
     _ = rust_syntax;
@@ -56,6 +57,7 @@ const Regular = struct {
     source_anchor: bool = false,
     source_crlf_anchor: bool = false,
     source_absolute_anchor: bool = false,
+    source_assertion: bool = false,
     has_required_literal: bool = false,
     /// A literal compiled for Unicode folding still has no line assertions.
     source_literal: ?[]u8 = null,
@@ -343,6 +345,46 @@ pub const Matcher = struct {
         };
     }
 
+    /// Count nonempty fixed matches without rebuilding per-match discovery
+    /// contexts. Null means a variable or multi-pattern matcher. Cancellation
+    /// returns the count reached so far, as ordinary occurrence iteration does.
+    pub fn countFixedOccurrences(self: *const Matcher, input: []const u8, start: usize, terminated: bool, token: ?*const CancellationToken) !?u64 {
+        if (self.entries.len != 1) return null;
+        var byte_mode = false;
+        const literal: *const Literal = switch (self.entries[0]) {
+            .literal => |*value| value,
+            .regular => |*regular| blk: {
+                byte_mode = regular.allows_byte_matches;
+                if (regular.scan_literal) |*value| break :blk value;
+                return null;
+            },
+        };
+        if (literal.needle.len == 0) return null;
+        // Nonempty literals never add a match at EOF, for either termination.
+        _ = terminated;
+        var count: u64 = 0;
+        var from = start;
+        while (from < input.len) {
+            if (token) |cancel| if (cancel.isCanceled()) break;
+            const at = literal.find(input, from) orelse break;
+            const span: Span = .{ .start = at, .end = at + literal.needle.len };
+            if (self.accepts(input, span, byte_mode)) {
+                count += 1;
+                from = span.end;
+            } else from = span.start + 1;
+        }
+        return count;
+    }
+
+    pub const SingleSetRepeat = metadata.SetRepeat;
+
+    pub fn singleSetRepeat(self: *const Matcher) ?SingleSetRepeat {
+        if (self.entries.len != 1 or self.options.word or self.options.whole_line or self.entries[0] != .regular) return null;
+        const regular = &self.entries[0].regular;
+        if (regular.source_assertion or regular.regex.limits.longest or regular.regex.program.notempty or regular.regex.program.notempty_atstart) return null;
+        return metadata.singleSetRepeat(regular.regex.program);
+    }
+
     pub const LineMatchMode = enum { slow, candidate, confirmed };
 
     /// Choose how a searcher confirms a line without inspecting its input.
@@ -554,7 +596,7 @@ pub const Matcher = struct {
     }
 
     fn makeRegularLiteralSet(self: *Matcher) !?*LiteralSet {
-        if (self.literal_set == null and self.entries.len != 0) fixed: {
+        if (self.literal_set == null and self.entries.len > 1) fixed: {
             for (self.entries) |entry| switch (entry) {
                 .literal => |literal| if (literal.ascii_insensitive) break :fixed,
                 .regular => |regular| if (regular.scan_literal == null) break :fixed,
@@ -578,6 +620,7 @@ pub const Matcher = struct {
             return result;
         }
         if (self.entries.len != 1 or self.entries[0] != .regular) return null;
+        if (self.entries[0].regular.scan_literal != null) return null;
         const program = self.entries[0].regular.regex.program;
         if (program.extended) return null;
         const literals = program.literal_set orelse program.caseless_literal_set orelse return null;
@@ -647,6 +690,7 @@ pub const Matcher = struct {
         if (self.scan_literal_set) |set| {
             if (!set.ascii_insensitive and set.needles.len <= 16) return .{ .matcher = self, .input = input, .regular_set = set };
         }
+        if (self.entries.len == 1 and self.entries[0] == .regular and self.entries[0].regular.scan_literal != null) return .{ .matcher = self, .input = input };
         // One literal cannot repeatedly rescan a missing competitor. Its
         // line-local count calls should stop at the current line boundary.
         if (self.literal_set == null or self.entries.len == 1 or self.entries.len > 16) return null;
@@ -729,6 +773,7 @@ pub const Matcher = struct {
             .source_anchor = inspected.has_anchors,
             .source_crlf_anchor = inspected.has_crlf_anchors,
             .source_absolute_anchor = inspected.has_absolute_anchors,
+            .source_assertion = source_assertion,
             .has_required_literal = has_required_literal,
         };
     }
