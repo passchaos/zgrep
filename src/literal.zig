@@ -387,6 +387,10 @@ pub const LiteralSet = struct {
     /// Grouped two-byte nibble filters for large sets whose exact pair lanes
     /// overflow; each group holds at most 32 literals.
     nibble: []regexz.nibble_filter.Filter = &.{},
+    /// Third bytes of the same sets; rejected pair candidates almost never
+    /// continue into a literal's third byte.
+    nibble_third_bytes: [16]u8 = undefined,
+    nibble_third_count: u8 = 0,
     /// Exact two-byte candidate masks for trie-backed sets.
     pair_ok: bool = false,
     pair_first_bytes: [16]u8 = undefined,
@@ -483,7 +487,11 @@ pub const LiteralSet = struct {
     /// Split an overflowing pair set into nibble-filter groups. The filters
     /// only reject candidates; the trie still verifies every hit.
     fn buildNibbleGroups(self: *LiteralSet) !void {
-        for (self.needles) |needle| if (needle.len < 2) return;
+        var all_have_third = true;
+        for (self.needles) |needle| {
+            if (needle.len < 2) return;
+            if (needle.len < 3) all_have_third = false;
+        }
         const max = 32;
         const count = (self.needles.len + max - 1) / max;
         const groups = try self.allocator.alloc(regexz.nibble_filter.Filter, count);
@@ -496,6 +504,24 @@ pub const LiteralSet = struct {
             };
         }
         self.nibble = groups;
+        if (!all_have_third) return;
+        for (self.needles) |needle| {
+            const byte = needle[2];
+            var seen = false;
+            for (self.nibble_third_bytes[0..self.nibble_third_count]) |existing| {
+                if (existing == byte) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (self.nibble_third_count == self.nibble_third_bytes.len) {
+                self.nibble_third_count = 0;
+                return;
+            }
+            self.nibble_third_bytes[self.nibble_third_count] = byte;
+            self.nibble_third_count += 1;
+        }
     }
 
     fn buildTrie(self: *LiteralSet) !void {
@@ -625,6 +651,13 @@ pub const LiteralSet = struct {
                 const second: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 1 ..].ptr)).*;
                 var any: @Vector(32, bool) = @splat(false);
                 for (self.nibble) |*filter| any = any | filter.candidates32(first, second);
+                if (self.nibble_third_count != 0 and offset + 34 <= input.len and @reduce(.Or, any)) {
+                    const third: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 2 ..].ptr)).*;
+                    var mask = third == @as(Vec, @splat(self.nibble_third_bytes[0]));
+                    var index: usize = 1;
+                    while (index < self.nibble_third_count) : (index += 1) mask = mask | (third == @as(Vec, @splat(self.nibble_third_bytes[index])));
+                    any = any & mask;
+                }
                 const bits: u32 = @bitCast(any);
                 if (bits != 0) return offset + @ctz(bits);
             }
@@ -635,6 +668,13 @@ pub const LiteralSet = struct {
                 const second: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 1 ..].ptr)).*;
                 var any: @Vector(16, bool) = @splat(false);
                 for (self.nibble) |*filter| any = any | filter.candidates(first, second);
+                if (self.nibble_third_count != 0 and offset + 18 <= input.len and @reduce(.Or, any)) {
+                    const third: Vec = @as(*align(1) const Vec, @ptrCast(input[offset + 2 ..].ptr)).*;
+                    var mask = third == @as(Vec, @splat(self.nibble_third_bytes[0]));
+                    var index: usize = 1;
+                    while (index < self.nibble_third_count) : (index += 1) mask = mask | (third == @as(Vec, @splat(self.nibble_third_bytes[index])));
+                    any = any & mask;
+                }
                 const bits: u16 = @bitCast(any);
                 if (bits != 0) return offset + @ctz(bits);
             }
@@ -644,7 +684,20 @@ pub const LiteralSet = struct {
             const first: Tail = @splat(input[offset]);
             const second: Tail = @splat(input[offset + 1]);
             for (self.nibble) |*filter| {
-                if (filter.candidates(first, second)[0]) return offset;
+                if (!filter.candidates(first, second)[0]) continue;
+                if (self.nibble_third_count != 0) {
+                    if (offset + 2 >= input.len) return null;
+                    const third = input[offset + 2];
+                    var found = false;
+                    for (self.nibble_third_bytes[0..self.nibble_third_count]) |byte| {
+                        if (byte == third) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) continue;
+                }
+                return offset;
             }
         }
         return null;
@@ -923,6 +976,20 @@ test "literal set overflows pair lanes into nibble groups" {
     const long = "x" ** 40 ++ "t0" ++ "y" ** 40;
     try std.testing.expectEqual(@as(usize, 19), set.find(long, 0, {}, acceptAll).?.pattern_index);
     try std.testing.expectEqual(Span{ .start = 40, .end = 42 }, set.find(long, 0, {}, acceptAll).?.span);
+}
+
+test "nibble third-byte filter preserves candidates and rejects misses" {
+    const patterns = [_][]const u8{ "a0z", "b0z", "c0z", "d0z", "e0z", "f0z", "g0z", "h0z", "i0z", "j0z", "k0z", "l0z", "m0z", "n0z", "o0z", "p0z", "q0z", "r0z", "s0z", "t0z" };
+    var set = try LiteralSet.init(std.testing.allocator, &patterns, false);
+    defer set.deinit();
+    try std.testing.expect(set.nibble.len != 0);
+    try std.testing.expectEqual(@as(u8, 1), set.nibble_third_count);
+    try std.testing.expect(set.find("c0x", 0, {}, acceptAll) == null);
+    const found = set.find("yyc0zyy", 0, {}, acceptAll).?;
+    try std.testing.expectEqual(@as(usize, 2), found.pattern_index);
+    try std.testing.expectEqual(Span{ .start = 2, .end = 5 }, found.span);
+    const long = "x" ** 40 ++ "t0z" ++ "y" ** 40;
+    try std.testing.expectEqual(Span{ .start = 40, .end = 43 }, set.find(long, 0, {}, acceptAll).?.span);
 }
 
 test "literal set agrees with naive byte matching at every offset" {
