@@ -384,6 +384,9 @@ pub const LiteralSet = struct {
     /// Trie sets that share a long prefix scan it with the literal scanner
     /// before walking the trie; this is more selective than the pair lanes.
     common: ?Literal = null,
+    /// Grouped two-byte nibble filters for large sets whose exact pair lanes
+    /// overflow; each group holds at most 32 literals.
+    nibble: []regexz.nibble_filter.Filter = &.{},
     /// Exact two-byte candidate masks for trie-backed sets.
     pair_ok: bool = false,
     pair_first_bytes: [16]u8 = undefined,
@@ -471,9 +474,28 @@ pub const LiteralSet = struct {
         if (!self.empty and needles.len >= 4) {
             const prefix = commonPrefix(needles, insensitive);
             if (prefix >= 3) self.common = try Literal.init(allocator, needles[0][0..prefix], insensitive);
+            if (self.common == null and !self.pair_ok and !insensitive) try self.buildNibbleGroups();
         }
         try self.buildTrie();
         return self;
+    }
+
+    /// Split an overflowing pair set into nibble-filter groups. The filters
+    /// only reject candidates; the trie still verifies every hit.
+    fn buildNibbleGroups(self: *LiteralSet) !void {
+        for (self.needles) |needle| if (needle.len < 2) return;
+        const max = 32;
+        const count = (self.needles.len + max - 1) / max;
+        const groups = try self.allocator.alloc(regexz.nibble_filter.Filter, count);
+        errdefer self.allocator.free(groups);
+        for (groups, 0..) |*group, index| {
+            const slice = self.needles[index * max .. @min((index + 1) * max, self.needles.len)];
+            group.* = regexz.nibble_filter.Filter.init(slice) orelse {
+                self.allocator.free(groups);
+                return;
+            };
+        }
+        self.nibble = groups;
     }
 
     fn buildTrie(self: *LiteralSet) !void {
@@ -484,6 +506,7 @@ pub const LiteralSet = struct {
     pub fn deinit(self: *LiteralSet) void {
         if (self.single) |*literal| literal.deinit();
         if (self.common) |*literal| literal.deinit();
+        if (self.nibble.len != 0) self.allocator.free(self.nibble);
         if (self.trie) |*trie| trie.deinit(self.allocator);
         self.allocator.free(self.needles);
         self.* = undefined;
@@ -561,6 +584,7 @@ pub const LiteralSet = struct {
         if (self.single) |*literal| return literal.find(input, from);
         if (self.common) |*literal| return literal.find(input, from);
         if (self.trie != null and self.pair_ok) return self.pairCandidate(input, from);
+        if (self.nibble.len != 0) return self.nibbleCandidate(input, from);
         if (self.multi) |*filter| {
             if (!self.ascii_insensitive) {
                 if (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2) and filter.pair_count <= 2)
@@ -585,6 +609,43 @@ pub const LiteralSet = struct {
         while (cursor < input.len) : (cursor += 1) {
             const byte = if (self.ascii_insensitive) std.ascii.toLower(input[cursor]) else input[cursor];
             if (self.bytes[byte]) return cursor;
+        }
+        return null;
+    }
+
+    /// Conservative two-byte nibble lanes for sets whose exact pair lanes
+    /// overflow. Any literal match starts with its first two bytes, so a
+    /// rejected position cannot hide a match.
+    fn nibbleCandidate(self: *LiteralSet, input: []const u8, from: usize) ?usize {
+        var offset = from;
+        if (comptime regexz.nibble_filter.wide_supported) {
+            const Vec = @Vector(32, u8);
+            while (input.len - offset >= 33) : (offset += 32) {
+                const first: Vec = input[offset..][0..32].*;
+                const second: Vec = input[offset + 1 ..][0..32].*;
+                var any: @Vector(32, bool) = @splat(false);
+                for (self.nibble) |*filter| any = any | filter.candidates32(first, second);
+                const bits: u32 = @bitCast(any);
+                if (bits != 0) return offset + @ctz(bits);
+            }
+        } else {
+            const Vec = @Vector(16, u8);
+            while (input.len - offset >= 17) : (offset += 16) {
+                const first: Vec = input[offset..][0..16].*;
+                const second: Vec = input[offset + 1 ..][0..16].*;
+                var any: @Vector(16, bool) = @splat(false);
+                for (self.nibble) |*filter| any = any | filter.candidates(first, second);
+                const bits: u16 = @bitCast(any);
+                if (bits != 0) return offset + @ctz(bits);
+            }
+        }
+        const Tail = @Vector(16, u8);
+        while (offset + 1 < input.len) : (offset += 1) {
+            const first: Tail = @splat(input[offset]);
+            const second: Tail = @splat(input[offset + 1]);
+            for (self.nibble) |*filter| {
+                if (filter.candidates(first, second)[0]) return offset;
+            }
         }
         return null;
     }
@@ -848,6 +909,20 @@ test "literal set preserves byte candidates and ASCII folding" {
     var folded = try LiteralSet.init(std.testing.allocator, &.{ "foo", "bar" }, true);
     defer folded.deinit();
     try std.testing.expectEqual(@as(usize, 0), folded.find("xFOO", 0, {}, acceptAll).?.pattern_index);
+}
+
+test "literal set overflows pair lanes into nibble groups" {
+    const patterns = [_][]const u8{ "a0", "b0", "c0", "d0", "e0", "f0", "g0", "h0", "i0", "j0", "k0", "l0", "m0", "n0", "o0", "p0", "q0", "r0", "s0", "t0" };
+    var set = try LiteralSet.init(std.testing.allocator, &patterns, false);
+    defer set.deinit();
+    try std.testing.expect(set.nibble.len != 0);
+    const found = set.find("xxc0yy", 0, {}, acceptAll).?;
+    try std.testing.expectEqual(@as(usize, 2), found.pattern_index);
+    try std.testing.expectEqual(Span{ .start = 2, .end = 4 }, found.span);
+    try std.testing.expect(set.find("zzzz", 0, {}, acceptAll) == null);
+    const long = "x" ** 40 ++ "t0" ++ "y" ** 40;
+    try std.testing.expectEqual(@as(usize, 19), set.find(long, 0, {}, acceptAll).?.pattern_index);
+    try std.testing.expectEqual(Span{ .start = 40, .end = 42 }, set.find(long, 0, {}, acceptAll).?.span);
 }
 
 test "literal set agrees with naive byte matching at every offset" {

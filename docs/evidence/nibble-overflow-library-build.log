@@ -1,0 +1,6 @@
+Build Summary: 4/4 steps succeeded
+bench-lib cached
++- install zgrep-library-bench cached
+   +- compile exe zgrep-library-bench ReleaseFast native cached 7ms MaxRSS:40M
+      +- options cached
+
